@@ -1,0 +1,140 @@
+"""Middleware de conciliação bidirecional Bling <-> Cora.
+
+Endpoints:
+  POST /webhooks/bling  -> recebe eventos de nota fiscal/pedido do Bling
+  POST /webhooks/cora   -> recebe eventos de status de boleto/pagamento da Cora
+  GET  /health          -> healthcheck
+  GET  /ledger          -> lista os lançamentos e status de conciliação (debug)
+
+A automação em si (o "batimento" propriamente dito) roda em background via
+APScheduler (app/scheduler.py), que faz polling do extrato da Cora e das
+contas a pagar/receber do Bling — os webhooks aqui aceleram a reação a
+eventos que os dois sistemas de fato notificam, mas não substituem o
+polling (ver comentários em scheduler.py sobre as limitações de cada API).
+"""
+import hashlib
+import hmac
+import logging
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from sqlmodel import select
+
+from app.bootstrap import materializar_credenciais_cora
+from app.config import settings
+from app.database import get_session, init_db
+from app.models import LedgerEntry, ProcessedEvent
+from app.scheduler import poll_bling_contas, poll_cora_extrato, start_scheduler
+
+logging.basicConfig(level=settings.log_level)
+logger = logging.getLogger("main")
+
+app = FastAPI(title="Bling <-> Cora Sync")
+
+_scheduler = None
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    global _scheduler
+    materializar_credenciais_cora()
+    init_db()
+    _scheduler = start_scheduler()
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+@app.get("/ledger")
+def listar_ledger(limit: int = 50) -> list[dict]:
+    with get_session() as session:
+        entries = session.exec(
+            select(LedgerEntry).order_by(LedgerEntry.created_at.desc()).limit(limit)
+        ).all()
+        return [e.dict() for e in entries]
+
+
+def _ja_processado(session, fonte: str, event_id: str) -> bool:
+    existente = session.exec(
+        select(ProcessedEvent).where(
+            ProcessedEvent.fonte == fonte, ProcessedEvent.event_id == event_id
+        )
+    ).first()
+    if existente:
+        return True
+    session.add(ProcessedEvent(fonte=fonte, event_id=event_id))
+    session.commit()
+    return False
+
+
+# ----------------------------------------------------------------------
+# Bling
+# ----------------------------------------------------------------------
+def _validar_assinatura_bling(body: bytes, assinatura: str) -> bool:
+    if not settings.bling_webhook_secret:
+        logger.warning("BLING_WEBHOOK_SECRET não configurado — pulando validação (INSEGURO)")
+        return True
+    esperado = "sha256=" + hmac.new(
+        settings.bling_webhook_secret.encode(), body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(esperado, assinatura or "")
+
+
+@app.post("/webhooks/bling")
+async def webhook_bling(request: Request, x_bling_signature_256: str = Header(default="")):
+    body = await request.body()
+    if not _validar_assinatura_bling(body, x_bling_signature_256):
+        raise HTTPException(status_code=401, detail="assinatura inválida")
+
+    payload = await request.json()
+    event_id = payload.get("eventId", "")
+    evento = payload.get("event", "")
+
+    with get_session() as session:
+        if event_id and _ja_processado(session, "bling", event_id):
+            return {"status": "duplicado_ignorado"}
+
+    logger.info("Webhook Bling recebido: %s (eventId=%s)", evento, event_id)
+
+    # Nota fiscal emitida geralmente cria uma conta a receber correspondente.
+    # Disparamos um poll pontual das contas a receber para pegar esse
+    # lançamento mais rápido do que esperar o próximo ciclo agendado.
+    if evento.startswith("invoice."):
+        poll_bling_contas()
+
+    # Sempre responder 2xx rapidamente (Bling reenvia por até 3 dias em
+    # caso contrário, e desativa o webhook após muitas falhas).
+    return {"status": "recebido"}
+
+
+# ----------------------------------------------------------------------
+# Cora
+# ----------------------------------------------------------------------
+def _validar_assinatura_cora(body: bytes, assinatura: str) -> bool:
+    if not settings.cora_webhook_secret:
+        logger.warning("CORA_WEBHOOK_SECRET não configurado — pulando validação (INSEGURO)")
+        return True
+    esperado = hmac.new(
+        settings.cora_webhook_secret.encode(), body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(esperado, assinatura or "")
+
+
+@app.post("/webhooks/cora")
+async def webhook_cora(request: Request, x_cora_signature: str = Header(default="")):
+    body = await request.body()
+    if not _validar_assinatura_cora(body, x_cora_signature):
+        raise HTTPException(status_code=401, detail="assinatura inválida")
+
+    payload = await request.json()
+    event_id = str(payload.get("id", payload.get("eventId", "")))
+
+    with get_session() as session:
+        if event_id and _ja_processado(session, "cora", event_id):
+            return {"status": "duplicado_ignorado"}
+
+    logger.info("Webhook Cora recebido: %s", payload.get("event", payload))
+
+    # Um boleto pago / pagamento concluído já vai aparecer no extrato no
+    # próximo poll, mas disparamos um poll pontual para reduzir a l

@@ -1,0 +1,66 @@
+databases:
+  - name: integracao-extrato-calimax-db
+    plan: free
+    databaseName: bling_cora
+    user: bling_cora
+
+services:
+  - type: web
+    name: integracao-extrato-calimax
+    runtime: python
+    plan: starter
+    region: oregon
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1"
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: integracao-extrato-calimax-db
+          property: connectionString
+
+      # Bling (preencha manualmente no dashboard, ou via `render env`)
+      - key: BLING_CLIENT_ID
+        sync: false
+      - key: BLING_CLIENT_SECRET
+        sync: false
+      - key: BLING_ACCESS_TOKEN
+        sync: false
+      - key: BLING_REFRESH_TOKEN
+        sync: false
+      - key: BLING_API_BASE
+        value: https://api.bling.com.br/Api/v3
+      - key: BLING_WEBHOOK_SECRET
+        sync: false
+      - key: BLING_CONTA_ID_CORA
+        sync: false
+
+      # Cora (mTLS) — cole o .pem/.key em base64 (ver README)
+      - key: CORA_ENV
+        value: stage
+      - key: CORA_CLIENT_ID
+        sync: false
+      - key: CORA_CERT_B64
+        sync: false
+      - key: CORA_KEY_B64
+        sync: false
+      - key: CORA_CERT_PATH
+        value: ./certs/certificate.pem
+      - key: CORA_KEY_PATH
+        value: ./certs/private-key.key
+      - key: CORA_TOKEN_URL
+        value: https://matls-clients.api.stage.cora.com.br/token
+      - key: CORA_API_BASE
+        value: https://api.stage.cora.com.br
+      - key: CORA_WEBHOOK_SECRET
+        sync: false
+      - key: CORA_WEBHOOK_PUBLIC_URL
+        sync: false
+
+      # App
+      - key: POLL_INTERVAL_MINUTES
+        value: "10"
+      - key: MATCH_WINDOW_DAYS
+        value: "2"
+      - key: LOG_LEVEL
+        value: INFO
