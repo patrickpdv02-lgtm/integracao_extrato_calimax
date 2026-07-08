@@ -102,10 +102,20 @@ def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="
         session.commit()
 
     # Garante que a próxima chamada ao Bling use esse token na hora, sem
-    # esperar o próximo restart do processo.
+    # esperar o próximo restart do processo. IMPORTANTE: não zeramos
+    # _expires_at aqui — isso forçaria um refresh imediato mesmo já tendo
+    # um access_token válido em mãos, o que sob carga (várias transações
+    # da Cora tentando criar contraparte ao mesmo tempo) já causou uma
+    # rajada de tentativas de refresh e um 429 (rate limit) no Bling.
+    # Assumimos que o access_token acabou de ser emitido e vale por mais
+    # alguns minutos; se estiver errado, o retry automático em caso de 401
+    # (ver _request) cobre o caso.
+    from time import time as _time
+
     bling_client._access_token = body.access_token
     bling_client._refresh_token = body.refresh_token
-    bling_client._expires_at = 0.0
+    bling_client._expires_at = _time() + 300
+    bling_client._proxima_tentativa_refresh = 0.0
     bling_client._db_carregado = True
 
     return {"status": "token gravado no banco"}
