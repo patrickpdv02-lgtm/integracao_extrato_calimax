@@ -13,6 +13,7 @@ Por que polling e não só webhook?
 O intervalo é definido em POLL_INTERVAL_MINUTES (.env).
 """
 import logging
+import re
 from datetime import date, datetime, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -27,7 +28,14 @@ logger = logging.getLogger("scheduler")
 
 
 def _to_datetime(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
+    """Converte string ISO 8601 em datetime "naive" (sem timezone).
+
+    A Cora às vezes retorna o offset de fuso "curto" (ex: "+00" em vez de
+    "+00:00"), que o datetime.fromisoformat do Python não aceita — por isso
+    normalizamos esse formato antes de fazer o parse."""
+    value = value.replace("Z", "+00:00")
+    value = re.sub(r"([+-]\d{2})$", r"\1:00", value)
+    return datetime.fromisoformat(value).replace(tzinfo=None)
 
 
 def poll_cora_extrato() -> None:
@@ -43,18 +51,21 @@ def poll_cora_extrato() -> None:
 
     with get_session() as session:
         for tx in transacoes:
-            tx_id = str(tx.get("id") or tx.get("transactionId"))
-            tipo = "entrada" if tx.get("type", "").upper() == "CREDIT" else "saida"
-            valor = abs(float(tx.get("amount", 0))) / 100  # Cora retorna em centavos
-            data_mov = _to_datetime(tx.get("date") or tx.get("createdAt"))
-            descricao = tx.get("description", "") or tx.get("counterparty", {}).get("name", "")
+            try:
+                tx_id = str(tx.get("id") or tx.get("transactionId"))
+                tipo = "entrada" if tx.get("type", "").upper() == "CREDIT" else "saida"
+                valor = abs(float(tx.get("amount", 0))) / 100  # Cora retorna em centavos
+                data_mov = _to_datetime(tx.get("date") or tx.get("createdAt"))
+                descricao = tx.get("description", "") or tx.get("counterparty", {}).get("name", "")
 
-            entry, status = registrar_lancamento(
-                session, "cora", tx_id, tipo, valor, data_mov, descricao, tx
-            )
+                entry, status = registrar_lancamento(
+                    session, "cora", tx_id, tipo, valor, data_mov, descricao, tx
+                )
 
-            if status == "sem_par":
-                _criar_contraparte_no_bling(entry)
+                if status == "sem_par":
+                    _criar_contraparte_no_bling(entry)
+            except Exception:
+                logger.exception("Falha ao processar transação da Cora: %s", tx.get("id"))
 
 
 def _criar_contraparte_no_bling(entry) -> None:
@@ -98,32 +109,38 @@ def poll_bling_contas() -> None:
             return
 
         for conta in receber:
-            if conta.get("situacao") not in (2, "recebido", "3"):  # ajustar conforme doc/situacao real
-                continue
-            registrar_lancamento(
-                session,
-                "bling",
-                str(conta["id"]),
-                "entrada",
-                float(conta["valor"]),
-                _to_datetime(conta.get("dataAlteracao") or conta.get("vencimento")),
-                conta.get("historico", ""),
-                conta,
-            )
+            try:
+                if conta.get("situacao") not in (2, "recebido", "3"):  # ajustar conforme doc/situacao real
+                    continue
+                registrar_lancamento(
+                    session,
+                    "bling",
+                    str(conta["id"]),
+                    "entrada",
+                    float(conta["valor"]),
+                    _to_datetime(conta.get("dataAlteracao") or conta.get("vencimento")),
+                    conta.get("historico", ""),
+                    conta,
+                )
+            except Exception:
+                logger.exception("Falha ao processar conta a receber do Bling: %s", conta.get("id"))
 
         for conta in pagar:
-            if conta.get("situacao") not in (2, "pago", "3"):
-                continue
-            registrar_lancamento(
-                session,
-                "bling",
-                str(conta["id"]),
-                "saida",
-                float(conta["valor"]),
-                _to_datetime(conta.get("dataAlteracao") or conta.get("vencimento")),
-                conta.get("historico", ""),
-                conta,
-            )
+            try:
+                if conta.get("situacao") not in (2, "pago", "3"):
+                    continue
+                registrar_lancamento(
+                    session,
+                    "bling",
+                    str(conta["id"]),
+                    "saida",
+                    float(conta["valor"]),
+                    _to_datetime(conta.get("dataAlteracao") or conta.get("vencimento")),
+                    conta.get("historico", ""),
+                    conta,
+                )
+            except Exception:
+                logger.exception("Falha ao processar conta a pagar do Bling: %s", conta.get("id"))
 
 
 def start_scheduler() -> BackgroundScheduler:
