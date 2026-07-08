@@ -56,7 +56,13 @@ def poll_cora_extrato() -> None:
                 tipo = "entrada" if tx.get("type", "").upper() == "CREDIT" else "saida"
                 valor = abs(float(tx.get("amount", 0))) / 100  # Cora retorna em centavos
                 data_mov = _to_datetime(tx.get("date") or tx.get("createdAt"))
-                descricao = tx.get("description", "") or tx.get("counterparty", {}).get("name", "")
+                # A descrição real vem aninhada em "transaction" (não no nível
+                # raiz), e o nome da contraparte é "counterParty" (P
+                # maiúsculo) — não "counterparty".
+                transacao_info = tx.get("transaction", {}) or {}
+                descricao = transacao_info.get("description") or transacao_info.get(
+                    "counterParty", {}
+                ).get("name", "")
 
                 entry, status = registrar_lancamento(
                     session, "cora", tx_id, tipo, valor, data_mov, descricao, tx
