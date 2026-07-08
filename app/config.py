@@ -13,6 +13,12 @@ class Settings(BaseSettings):
     bling_api_base: str = "https://api.bling.com.br/Api/v3"
     bling_webhook_secret: str = ""
     bling_conta_id_cora: str = ""
+    # Categoria "Outros" usada nos lançamentos de SAÍDA (débito) criados
+    # automaticamente a partir do extrato da Cora, quando nenhuma conta a
+    # pagar correspondente é encontrada no Bling. É só um valor inicial —
+    # pode ser trocado a qualquer momento via variável de ambiente no Render
+    # (BLING_CATEGORIA_ID_OUTROS), sem precisar mexer no código.
+    bling_categoria_id_outros: str = "14681999853"
 
     # Cora
     cora_env: str = "stage"
@@ -34,6 +40,9 @@ class Settings(BaseSettings):
     poll_interval_minutes: int = 10
     match_window_days: int = 2
     log_level: str = "INFO"
+    # Senha simples para o endpoint /internal/poll, usado por um Cron Job
+    # externo (ex: Render Cron Jobs) para acordar o serviço no plano Free,
+    # que "dorme" sem tráfego e mata o scheduler interno junto.
     internal_poll_secret: str = ""
 
 
