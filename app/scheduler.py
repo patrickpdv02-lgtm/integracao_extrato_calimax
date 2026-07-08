@@ -33,6 +33,11 @@ TOLERANCIA_VALOR = 0.01
 
 
 def _to_datetime(value: str) -> datetime:
+    """Converte string ISO 8601 em datetime "naive" (sem timezone).
+
+    A Cora às vezes retorna o offset de fuso "curto" (ex: "+00" em vez de
+    "+00:00"), que o datetime.fromisoformat do Python não aceita — por isso
+    normalizamos esse formato antes de fazer o parse."""
     value = value.replace("Z", "+00:00")
     value = re.sub(r"([+-]\d{2})$", r"\1:00", value)
     return datetime.fromisoformat(value).replace(tzinfo=None)
@@ -43,6 +48,11 @@ def _dump(raw: dict) -> str:
 
 
 def _de_conta_cora(conta: dict) -> bool:
+    """True se o lançamento pertence à conta contábil configurada (Banco
+    Cora Calimax). Os boletos da Calimax nascem e são baixados numa conta
+    separada dentro do Bling ("Bling Conta") — filtrar por contaContabil já
+    exclui esses boletos automaticamente, sem precisar identificá-los um a
+    um."""
     conta_contabil = conta.get("contaContabil") or {}
     return str(conta_contabil.get("id", "")) == str(settings.bling_conta_id_cora)
 
@@ -56,6 +66,23 @@ def _nomes_parecidos(a: str, b: str) -> bool:
 
 
 def poll_cora_extrato() -> None:
+    """Lê o extrato da Cora dos últimos N dias.
+
+    Fluxo (definido junto com o financeiro da Calimax):
+    - Crédito (dinheiro entrando na Cora, ex: Pix recebido): normalmente
+      NÃO existe ainda no Bling (só descobrimos o que é ao ler o extrato).
+      Tentamos, nesta ordem: (1) dar baixa numa conta a receber ABERTA que
+      bata no valor (baixa pode ser parcial, se o valor recebido for menor
+      que o total da conta); (2) casar com algo que o Bling já lançou
+      automaticamente (ex: transferência interna Bling Conta -> Cora
+      Calimax, que já nasce baixada nos dois lados); (3) se nada bater,
+      cria um lançamento avulso mesmo assim, marcado como não conciliado.
+    - Débito (dinheiro saindo da Cora, ex: pagamento a fornecedor/
+      funcionário): tentamos casar com uma conta a pagar (aberta ou já
+      baixada) do Bling. Se não achar nada, criamos automaticamente no
+      Bling já baixada — o ajuste de categoria é feito manualmente depois,
+      direto no Bling.
+    """
     fim = date.today()
     inicio = fim - timedelta(days=settings.match_window_days + 1)
     try:
@@ -78,8 +105,11 @@ def poll_cora_extrato() -> None:
                     continue
 
                 tipo = "entrada" if tx.get("type", "").upper() == "CREDIT" else "saida"
-                valor = abs(float(tx.get("amount", 0))) / 100
+                valor = abs(float(tx.get("amount", 0))) / 100  # Cora retorna em centavos
                 data_mov = _to_datetime(tx.get("date") or tx.get("createdAt"))
+                # A descrição real vem aninhada em "transaction" (não no nível
+                # raiz), e o nome da contraparte é "counterParty" (P
+                # maiúsculo) — não "counterparty".
                 transacao_info = tx.get("transaction", {}) or {}
                 contraparte_nome = (transacao_info.get("counterParty") or {}).get("name", "")
                 descricao = transacao_info.get("description") or contraparte_nome
@@ -106,6 +136,9 @@ def _processar_credito_cora(
         logger.exception("Falha ao listar contas a receber abertas do Bling")
         abertas = []
 
+    # 1. Match exato de valor -> baixa total. Se houver mais de um candidato
+    # com o mesmo valor, tenta desempatar pelo nome do contato; se
+    # continuar ambíguo, NÃO arrisca escolher errado — cai pro próximo passo.
     exatos = [c for c in abertas if abs(float(c.get("valor", 0)) - valor) <= TOLERANCIA_VALOR]
     if len(exatos) > 1:
         exatos = [
@@ -118,6 +151,9 @@ def _processar_credito_cora(
         ):
             return
 
+    # 2. Sem match exato: tenta achar candidato pra BAIXA PARCIAL (valor da
+    # conta aberta maior que o valor recebido agora). Só faz isso se restar
+    # exatamente 1 candidato razoável (valor maior + nome parecido).
     parciais = [
         c for c in abertas
         if float(c.get("valor", 0)) > valor + TOLERANCIA_VALOR
@@ -129,6 +165,9 @@ def _processar_credito_cora(
         ):
             return
 
+    # 3. Sem candidato em aberto: tenta casar com algo que o Bling já
+    # lançou automaticamente (ex: transferência Bling Conta -> Cora
+    # Calimax, que já nasce baixada nos dois lados dentro do Bling).
     entry, status = registrar_lancamento(
         session, "cora", tx_id, "entrada", valor, data_mov, descricao, raw
     )
@@ -152,10 +191,15 @@ def _processar_debito_cora(
         ):
             return
 
+    # Sem candidato em aberto (ou ambíguo): tenta casar com uma conta a
+    # pagar já baixada no Bling (ex: financeiro já marcou como paga por lá).
     entry, status = registrar_lancamento(
         session, "cora", tx_id, "saida", valor, data_mov, descricao, raw
     )
     if status == "sem_par":
+        # Cria automaticamente no Bling já baixada -- o ajuste de categoria
+        # é feito manualmente depois, direto no Bling (combinado com o
+        # financeiro da Calimax).
         _criar_avulsa_nao_conciliada(entry, "saida")
 
 
@@ -163,6 +207,9 @@ def _baixar_e_registrar(
     session, tipo_conta: str, conta_bling: dict, tx_id: str, tipo: str, valor: float,
     data_mov: datetime, descricao: str, raw: dict,
 ) -> bool:
+    """Dá baixa (total ou parcial) numa conta do Bling já existente e
+    registra os dois lados do ledger já conciliados entre si. Retorna True
+    se deu certo."""
     try:
         if tipo_conta == "receber":
             bling_client.baixar_conta_receber(str(conta_bling["id"]), data_mov.date(), valor)
@@ -206,9 +253,11 @@ def _baixar_e_registrar(
 def _descrever_transacao_cora(raw: dict) -> str:
     """Monta um resumo legível dos dados da transação da Cora para colocar
     no histórico do lançamento no Bling: tipo de operação (Pix/boleto/
-    transferência), beneficiário (inclusive em pagamento de boleto), a
-    descrição/detalhamento opcional que a Cora pede ao pagar/transferir, e
-    a categoria informada na Cora (se houver)."""
+    transferência), beneficiário/contraparte (inclusive em pagamento de
+    boleto, onde o beneficiário também vem no counterParty), documento,
+    a descrição/detalhamento opcional que a Cora pede ao efetuar um
+    pagamento ou transferência, e a categoria informada na Cora (se houver).
+    """
     transacao = raw.get("transaction") or {}
     tipo_op = transacao.get("type", "")
     contraparte = transacao.get("counterParty") or {}
@@ -234,10 +283,23 @@ def _descrever_transacao_cora(raw: dict) -> str:
 
 
 def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
-    """Padrão combinado com o financeiro para débito (saída) sem par no
-    Bling: categoria "Outros", tipo saída, e histórico com os dados da
-    transação na Cora (beneficiário e detalhamento). Contato é reaproveitado
-    do cadastro do Bling quando já existir; senão, lança só com o nome."""
+    """Cria no Bling o lançamento equivalente a uma transação que já
+    aconteceu na Cora e não achou nenhum par (nem em aberto, nem já
+    lançado). Já entra baixado, pois o dinheiro já efetivamente entrou/saiu
+    da conta. Competência: entrada = data da venda (usamos a data do
+    movimento como aproximação, pois a Cora não informa a venda original);
+    saída = data do pagamento (a própria data do movimento).
+
+    Padrão combinado com o financeiro para débito (saída) sem par no Bling:
+    categoria "Outros", tipo saída, e histórico com os dados da transação
+    na Cora (inclusive beneficiário e o detalhamento opcional que a Cora
+    pede ao pagar/transferir). O contato é reaproveitado do cadastro do
+    Bling quando já existir (ver BlingClient._resolver_contato); senão,
+    lança só com o nome."""
+    # O payload completo salvo no ledger (raw_payload) é a própria transação
+    # da Cora -- extraímos dele o beneficiário/documento e os detalhes extra
+    # em vez de guardar em outro lugar, pra não precisar mudar o schema do
+    # ledger.
     raw: dict = {}
     try:
         raw = json.loads(entry.raw_payload or "{}")
@@ -254,6 +316,7 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
     contraparte = (raw.get("transaction") or {}).get("counterParty") or {}
     nome_contato = (contraparte.get("name") or entry.descricao or "").strip()[:60]
     documento_contato = contraparte.get("identity", "")
+    forma_pagamento_id = _forma_pagamento_id(raw, tipo)
 
     try:
         if tipo == "entrada":
@@ -265,6 +328,7 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
                 documento_contato=documento_contato,
                 situacao_baixada=True,
                 competencia=entry.data_movimento.date(),
+                forma_pagamento_id=forma_pagamento_id,
             )
         else:
             bling_client.criar_conta_pagar_avulsa(
@@ -276,13 +340,43 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
                 situacao_baixada=True,
                 competencia=entry.data_movimento.date(),
                 categoria_id=settings.bling_categoria_id_outros,
+                forma_pagamento_id=forma_pagamento_id,
             )
         logger.info("Criado lançamento avulso (não conciliado) no Bling para Cora#%s", entry.origem_id)
     except Exception:
         logger.exception("Falha ao criar lançamento avulso no Bling para Cora#%s", entry.origem_id)
 
 
+def _forma_pagamento_id(raw: dict, tipo: str) -> str:
+    """Decide a forma de pagamento (Bling) a partir do transaction.type real
+    da Cora. Enum confirmado na doc oficial da Cora (consulta-de-extrato):
+    PIX | PAYMENT | TRANSFER | FEE. "PAYMENT" é usado tanto pra pagamento de
+    boleto (débito) quanto pra recebimento de boleto emitido pela Calimax
+    (crédito) -- por isso duas IDs de boleto diferentes conforme o sentido.
+    TRANSFER/FEE não têm forma de pagamento própria cadastrada no Bling
+    pra essa conta, então caem no Pix (única outra forma cadastrada)."""
+    tipo_op = ((raw.get("transaction") or {}).get("type") or "").strip().upper()
+    eh_boleto = tipo_op == "PAYMENT"
+    if tipo == "entrada":
+        return (
+            settings.bling_forma_pagamento_id_boleto_receber
+            if eh_boleto
+            else settings.bling_forma_pagamento_id_pix
+        )
+    return (
+        settings.bling_forma_pagamento_id_boleto_pagar
+        if eh_boleto
+        else settings.bling_forma_pagamento_id_pix
+    )
+
+
 def poll_bling_contas() -> None:
+    """Lê contas a receber/pagar BAIXADAS recentemente no Bling, filtradas
+    pela conta contábil "Banco Cora Calimax" (não há webhook pra esse
+    recurso, por isso o polling). Serve como pool de candidatos pro caso em
+    que o Bling já lançou e baixou algo automaticamente (ex: transferência
+    interna Bling Conta -> Cora Calimax) antes do extrato da Cora confirmar
+    -- ver _processar_credito_cora / _processar_debito_cora."""
     desde = (date.today() - timedelta(days=settings.match_window_days + 1)).isoformat()
 
     with get_session() as session:
@@ -297,13 +391,17 @@ def poll_bling_contas() -> None:
             try:
                 if not _de_conta_cora(conta):
                     continue
-                if conta.get("situacao") not in (2, "recebido", "3"):
+                if conta.get("situacao") not in (2, "recebido", "3"):  # ajustar conforme doc/situacao real
                     continue
                 registrar_lancamento(
-                    session, "bling", str(conta["id"]), "entrada",
+                    session,
+                    "bling",
+                    str(conta["id"]),
+                    "entrada",
                     float(conta["valor"]),
                     _to_datetime(conta.get("dataAlteracao") or conta.get("vencimento")),
-                    conta.get("historico", ""), conta,
+                    conta.get("historico", ""),
+                    conta,
                 )
             except Exception:
                 logger.exception("Falha ao processar conta a receber do Bling: %s", conta.get("id"))
@@ -315,10 +413,14 @@ def poll_bling_contas() -> None:
                 if conta.get("situacao") not in (2, "pago", "3"):
                     continue
                 registrar_lancamento(
-                    session, "bling", str(conta["id"]), "saida",
+                    session,
+                    "bling",
+                    str(conta["id"]),
+                    "saida",
                     float(conta["valor"]),
                     _to_datetime(conta.get("dataAlteracao") or conta.get("vencimento")),
-                    conta.get("historico", ""), conta,
+                    conta.get("historico", ""),
+                    conta,
                 )
             except Exception:
                 logger.exception("Falha ao processar conta a pagar do Bling: %s", conta.get("id"))
