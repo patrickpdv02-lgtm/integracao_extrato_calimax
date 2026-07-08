@@ -121,18 +121,17 @@ def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="
     return {"status": "token gravado no banco"}
 
 
-@app.get("/internal/bling-debug/{tipo}/{conta_id}")
-def bling_debug(tipo: str, conta_id: str, x_poll_secret: str = Header(default="")) -> dict:
-    """Endpoint temporário de diagnóstico: mostra o payload completo de UM
-    lançamento (receber/pagar) direto da API do Bling, pra descobrirmos o
-    nome exato do campo de data de pagamento/recebimento efetivo (a lista
-    só traz 'vencimento', que é a data de VENCIMENTO, não de baixa —
-    por isso a conciliação não está batendo com o extrato da Cora)."""
+@app.get("/internal/bling-debug/{caminho:path}")
+def bling_debug(caminho: str, x_poll_secret: str = Header(default="")) -> dict:
+    """Endpoint temporário de diagnóstico: encaminha um GET qualquer para a
+    API do Bling (ex: /internal/bling-debug/contas/receber/123 ou
+    /internal/bling-debug/borderos/456), usando o client já autenticado.
+    Existe pra explorarmos o schema real de recursos (ex: borderôs) sem
+    precisar redeployar a cada tentativa. NÃO expor isso publicamente depois
+    de terminar a investigação."""
     if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
         raise HTTPException(status_code=401, detail="secret inválido")
-    if tipo not in ("receber", "pagar"):
-        raise HTTPException(status_code=400, detail="tipo deve ser 'receber' ou 'pagar'")
-    resp = bling_client._request("GET", f"/contas/{tipo}/{conta_id}")
+    resp = bling_client._request("GET", f"/{caminho}")
     return resp.json()
 
 
