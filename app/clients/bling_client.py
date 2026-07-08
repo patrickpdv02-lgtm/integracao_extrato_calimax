@@ -26,9 +26,56 @@ TOKEN_URL = "https://www.bling.com.br/Api/v3/oauth/token"
 
 class BlingClient:
     def __init__(self) -> None:
+        # Valores do .env usados só como "semente" na primeira execução —
+        # depois disso, o token real vive no banco (ver _carregar_do_banco).
         self._access_token = settings.bling_access_token
         self._refresh_token = settings.bling_refresh_token
         self._expires_at = 0.0  # epoch seconds; 0 = força refresh na 1a chamada
+        self._db_carregado = False
+
+    # ------------------------------------------------------------------
+    # Persistência do token (o refresh_token do Bling é de uso único; sem
+    # isso, todo restart do processo — comum no plano Free do Render, que
+    # dorme sem tráfego — voltaria a usar o valor antigo do .env e quebraria)
+    # ------------------------------------------------------------------
+    def _carregar_do_banco(self) -> None:
+        if self._db_carregado:
+            return
+        self._db_carregado = True
+        try:
+            from app.database import get_session
+            from app.models import BlingToken
+
+            with get_session() as session:
+                token = session.get(BlingToken, 1)
+                if token:
+                    self._access_token = token.access_token
+                    self._refresh_token = token.refresh_token
+                    logger.info("Token do Bling carregado do banco (mais recente que o .env)")
+        except Exception:
+            logger.exception("Falha ao carregar token do Bling do banco — usando valores do .env")
+
+    def _salvar_no_banco(self) -> None:
+        try:
+            from datetime import datetime
+
+            from app.database import get_session
+            from app.models import BlingToken
+
+            with get_session() as session:
+                token = session.get(BlingToken, 1)
+                if token:
+                    token.access_token = self._access_token
+                    token.refresh_token = self._refresh_token
+                    token.updated_at = datetime.utcnow()
+                else:
+                    token = BlingToken(
+                        id=1, access_token=self._access_token, refresh_token=self._refresh_token
+                    )
+                session.add(token)
+                session.commit()
+        except Exception:
+            logger.exception("Falha ao salvar token do Bling no banco (vai perder no próximo restart)")
 
     # ------------------------------------------------------------------
     # Autenticação
@@ -38,6 +85,7 @@ class BlingClient:
         return "Basic " + base64.b64encode(raw).decode()
 
     def _refresh_access_token(self) -> None:
+        self._carregar_do_banco()
         logger.info("Renovando access_token do Bling via refresh_token")
         resp = httpx.post(
             TOKEN_URL,
@@ -58,10 +106,8 @@ class BlingClient:
         self._refresh_token = data.get("refresh_token", self._refresh_token)
         # Bling normalmente expira em 6h (21600s); renovamos com folga de 60s
         self._expires_at = time.time() + int(data.get("expires_in", 21600)) - 60
-        logger.info(
-            "Novo refresh_token do Bling: guarde-o em BLING_REFRESH_TOKEN "
-            "(ele muda a cada renovação)."
-        )
+        self._salvar_no_banco()
+        logger.info("Token do Bling renovado e salvo no banco.")
 
     def _headers(self) -> dict:
         if not self._access_token or time.time() >= self._expires_at:
