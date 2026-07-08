@@ -86,7 +86,9 @@ class CoraClient:
         }
         resp = self._request("GET", "/bank-statement/statement", params=params)
         body = resp.json()
-        return body.get("cursor", {}).get("data", body.get("data", []))
+        # A resposta real da Cora traz a lista de transações em "entries"
+        # (não em "cursor.data"/"data" como a doc genérica sugeria).
+        return body.get("entries", [])
 
     def saldo(self) -> dict:
         resp = self._request("GET", "/balance")
