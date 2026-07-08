@@ -101,15 +101,6 @@ def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="
         session.add(token)
         session.commit()
 
-    # Garante que a próxima chamada ao Bling use esse token na hora, sem
-    # esperar o próximo restart do processo. IMPORTANTE: não zeramos
-    # _expires_at aqui — isso forçaria um refresh imediato mesmo já tendo
-    # um access_token válido em mãos, o que sob carga (várias transações
-    # da Cora tentando criar contraparte ao mesmo tempo) já causou uma
-    # rajada de tentativas de refresh e um 429 (rate limit) no Bling.
-    # Assumimos que o access_token acabou de ser emitido e vale por mais
-    # alguns minutos; se estiver errado, o retry automático em caso de 401
-    # (ver _request) cobre o caso.
     from time import time as _time
 
     bling_client._access_token = body.access_token
@@ -122,16 +113,17 @@ def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="
 
 
 @app.get("/internal/bling-debug/{caminho:path}")
-def bling_debug(caminho: str, x_poll_secret: str = Header(default="")) -> dict:
+def bling_debug(caminho: str, request: Request, x_poll_secret: str = Header(default="")) -> dict:
     """Endpoint temporário de diagnóstico: encaminha um GET qualquer para a
     API do Bling (ex: /internal/bling-debug/contas/receber/123 ou
-    /internal/bling-debug/borderos/456), usando o client já autenticado.
-    Existe pra explorarmos o schema real de recursos (ex: borderôs) sem
-    precisar redeployar a cada tentativa. NÃO expor isso publicamente depois
-    de terminar a investigação."""
+    /internal/bling-debug/contatos?pesquisa=foo), usando o client já
+    autenticado. Encaminha também a query string (antes não encaminhava, o
+    que fazia qualquer filtro de busca ser ignorado silenciosamente). Existe
+    pra explorarmos o schema real de recursos sem precisar redeployar a cada
+    tentativa. NÃO expor isso publicamente depois de terminar a investigação."""
     if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
         raise HTTPException(status_code=401, detail="secret inválido")
-    resp = bling_client._request("GET", f"/{caminho}")
+    resp = bling_client._request("GET", f"/{caminho}", params=dict(request.query_params))
     return resp.json()
 
 
@@ -240,14 +232,9 @@ async def webhook_bling(request: Request, x_bling_signature_256: str = Header(de
 
     logger.info("Webhook Bling recebido: %s (eventId=%s)", evento, event_id)
 
-    # Nota fiscal emitida geralmente cria uma conta a receber correspondente.
-    # Disparamos um poll pontual das contas a receber para pegar esse
-    # lançamento mais rápido do que esperar o próximo ciclo agendado.
     if evento.startswith("invoice."):
         poll_bling_contas()
 
-    # Sempre responder 2xx rapidamente (Bling reenvia por até 3 dias em
-    # caso contrário, e desativa o webhook após muitas falhas).
     return {"status": "recebido"}
 
 
@@ -279,9 +266,6 @@ async def webhook_cora(request: Request, x_cora_signature: str = Header(default=
 
     logger.info("Webhook Cora recebido: %s", payload.get("event", payload))
 
-    # Um boleto pago / pagamento concluído já vai aparecer no extrato no
-    # próximo poll, mas disparamos um poll pontual para reduzir a latência
-    # de conciliação.
     poll_cora_extrato()
 
     return {"status": "recebido"}
