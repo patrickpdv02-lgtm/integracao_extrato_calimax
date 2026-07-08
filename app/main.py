@@ -5,6 +5,8 @@ Endpoints:
   POST /webhooks/cora   -> recebe eventos de status de boleto/pagamento da Cora
   GET  /health          -> healthcheck
   GET  /ledger          -> lista os lançamentos e status de conciliação (debug)
+  POST /ledger/{id}/desfazer-conciliacao -> desfaz um casamento incorreto
+  DELETE /ledger/{id}   -> remove um lançamento do ledger interno
 
 A automação em si (o "batimento" propriamente dito) roda em background via
 APScheduler (app/scheduler.py), que faz polling do extrato da Cora e das
@@ -53,6 +55,60 @@ def listar_ledger(limit: int = 50) -> list[dict]:
             select(LedgerEntry).order_by(LedgerEntry.created_at.desc()).limit(limit)
         ).all()
         return [e.dict() for e in entries]
+
+
+@app.post("/ledger/{entry_id}/desfazer-conciliacao")
+def desfazer_conciliacao(entry_id: int) -> dict:
+    """Desfaz um casamento incorreto entre dois lançamentos (Bling <-> Cora).
+
+    Não mexe em nada no Bling nem na Cora — só reseta o status interno
+    (volta os dois lados para "pendente"), para que a próxima rodada de
+    polling tente casar de novo, ou para você intervir manualmente."""
+    with get_session() as session:
+        entry = session.get(LedgerEntry, entry_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail="lançamento não encontrado")
+
+        par = session.get(LedgerEntry, entry.matched_with_id) if entry.matched_with_id else None
+
+        entry.status = "pendente"
+        entry.matched_with_id = None
+        session.add(entry)
+
+        if par:
+            par.status = "pendente"
+            par.matched_with_id = None
+            session.add(par)
+
+        session.commit()
+        return {
+            "status": "desfeito",
+            "entry_id": entry.id,
+            "par_id": par.id if par else None,
+        }
+
+
+@app.delete("/ledger/{entry_id}")
+def remover_lancamento(entry_id: int) -> dict:
+    """Remove um lançamento do nosso ledger interno (não apaga nada no Bling
+    ou na Cora — use isso quando um registro foi criado por engano e você já
+    excluiu/corrigiu a contraparte real no Bling, para o sistema parar de
+    tentar conciliar com ele."""
+    with get_session() as session:
+        entry = session.get(LedgerEntry, entry_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail="lançamento não encontrado")
+
+        if entry.matched_with_id:
+            par = session.get(LedgerEntry, entry.matched_with_id)
+            if par:
+                par.status = "pendente"
+                par.matched_with_id = None
+                session.add(par)
+
+        session.delete(entry)
+        session.commit()
+        return {"status": "removido", "entry_id": entry_id}
 
 
 def _ja_processado(session, fonte: str, event_id: str) -> bool:
@@ -137,4 +193,8 @@ async def webhook_cora(request: Request, x_cora_signature: str = Header(default=
     logger.info("Webhook Cora recebido: %s", payload.get("event", payload))
 
     # Um boleto pago / pagamento concluído já vai aparecer no extrato no
-    # próximo poll, mas disparamos um poll pontual para reduzir a l
+    # próximo poll, mas disparamos um poll pontual para reduzir a latência
+    # de conciliação.
+    poll_cora_extrato()
+
+    return {"status": "recebido"}
