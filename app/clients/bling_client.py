@@ -102,9 +102,26 @@ class BlingClient:
         return "Basic " + base64.b64encode(raw).decode()
 
     def _refresh_access_token(self) -> None:
+        expires_antes_de_carregar = self._expires_at
         self._carregar_do_banco()
 
         agora = time.time()
+
+        # _headers() decide chamar este método ANTES de carregarmos do banco
+        # (na 1a chamada do processo, _expires_at começa em 0.0). Se o load
+        # do banco acabou de nos dar um token com validade futura (grace
+        # period), não faz sentido continuar e renovar mesmo assim — isso
+        # jogaria fora um refresh_token ainda bom só porque o processo
+        # acabou de subir. Só seguimos com o refresh de verdade se o token
+        # carregado (ou já em memória) realmente está vencido.
+        if agora < self._expires_at:
+            if self._expires_at != expires_antes_de_carregar:
+                logger.info(
+                    "Token do Bling carregado do banco ainda dentro da validade "
+                    "(grace period) — pulando renovação"
+                )
+            return
+
         if agora < self._proxima_tentativa_refresh:
             # Ainda em cooldown de uma falha recente (ex: 429): não tenta de
             # novo, usa o access_token atual mesmo (pode estar vencido, mas
