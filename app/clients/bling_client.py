@@ -26,26 +26,13 @@ TOKEN_URL = "https://www.bling.com.br/Api/v3/oauth/token"
 
 class BlingClient:
     def __init__(self) -> None:
-        # Valores do .env usados só como "semente" na primeira execução —
-        # depois disso, o token real vive no banco (ver _carregar_do_banco).
         self._access_token = settings.bling_access_token
         self._refresh_token = settings.bling_refresh_token
-        self._expires_at = 0.0  # epoch seconds; 0 = força refresh na 1a chamada
+        self._expires_at = 0.0
         self._db_carregado = False
-        # Evita martelar o endpoint de token do Bling quando uma renovação
-        # falha (ex: 429 Too Many Requests): sem isso, cada chamada de API
-        # subsequente tenta renovar de novo, e um lote de N transações da
-        # Cora gera N tentativas de refresh em segundos, o que só piora um
-        # rate limit já em curso. Depois de uma falha, esperamos esse tempo
-        # antes de tentar renovar de novo.
         self._proxima_tentativa_refresh = 0.0
         self._cooldown_segundos = 30
 
-    # ------------------------------------------------------------------
-    # Persistência do token (o refresh_token do Bling é de uso único; sem
-    # isso, todo restart do processo — comum no plano Free do Render, que
-    # dorme sem tráfego — voltaria a usar o valor antigo do .env e quebraria)
-    # ------------------------------------------------------------------
     def _carregar_do_banco(self) -> None:
         if self._db_carregado:
             return
@@ -86,9 +73,6 @@ class BlingClient:
         except Exception:
             logger.exception("Falha ao salvar token do Bling no banco (vai perder no próximo restart)")
 
-    # ------------------------------------------------------------------
-    # Autenticação
-    # ------------------------------------------------------------------
     def _basic_auth_header(self) -> str:
         raw = f"{settings.bling_client_id}:{settings.bling_client_secret}".encode()
         return "Basic " + base64.b64encode(raw).decode()
@@ -199,13 +183,6 @@ class BlingClient:
     def buscar_contato_id(
         self, documento: str = "", nome: str = "", max_paginas: int = 5
     ) -> Optional[int]:
-        """Procura um contato JÁ CADASTRADO no Bling por CPF/CNPJ (prioridade)
-        ou, na falta de documento, por nome exato. Os filtros de busca da
-        API de contatos do Bling não se mostraram confiáveis nos testes, então
-        comparamos localmente, varrendo as primeiras páginas do cadastro.
-        Existe porque, na prática, beneficiários de pagamentos feitos pela
-        Cora (fornecedores, funcionários) costumam já estar cadastrados no
-        Bling -- reaproveitar evita duplicar contato a cada lançamento."""
         doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
         nome_norm = (nome or "").strip().lower()
         if not doc_limpo and not nome_norm:
@@ -242,17 +219,23 @@ class BlingClient:
     # não existe ainda um lançamento correspondente no Bling)
     # ------------------------------------------------------------------
     def _resolver_contato(self, nome: str, documento: str, default_nome: str) -> dict:
-        """Monta o objeto "contato" para criação de conta a receber/pagar.
-        Prioriza reaproveitar um contato já cadastrado no Bling (busca por
-        CPF/CNPJ e, na falta dele, por nome exato); se não achar nenhum,
-        lança só com o nome, sem inventar documento -- como combinado com o
-        financeiro ("se não estiverem cadastrados, lança somente o nome
-        mesmo")."""
+        """IMPORTANTE (descoberto comparando com um lançamento real do
+        Bling): mesmo referenciando um contato já existente por "id", o
+        Bling ainda exige "nome" preenchido junto -- nunca manda só o id
+        sozinho. E o campo do tipo de pessoa se chama "tipo" (F/J), não
+        "tipoPessoa"."""
         nome_final = (nome or default_nome).strip()[:100] or default_nome
+        contato: dict[str, Any] = {"nome": nome_final}
+
         contato_id = self.buscar_contato_id(documento=documento, nome=nome_final)
         if contato_id:
-            return {"id": contato_id}
-        return {"nome": nome_final}
+            contato["id"] = contato_id
+        else:
+            doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
+            if doc_limpo:
+                contato["numeroDocumento"] = doc_limpo
+                contato["tipo"] = "J" if len(doc_limpo) > 11 else "F"
+        return contato
 
     def criar_conta_receber_avulsa(
         self,
@@ -281,6 +264,10 @@ class BlingClient:
         if situacao_baixada:
             conta_id = (criada.get("data") or criada).get("id")
             if conta_id:
+                # O Bling recusa baixar uma conta imediatamente após criá-la
+                # ("Aguarde alguns instantes para realizar esta operação") --
+                # descoberto via log de erro real. Um respiro curto resolve.
+                time.sleep(3)
                 self.baixar_conta_receber(str(conta_id), vencimento, valor)
         return criada
 
@@ -295,14 +282,13 @@ class BlingClient:
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
     ) -> dict:
-        """Se nenhuma categoria for informada, usa a categoria padrão
-        "Outros" (combinado com o financeiro: débito vindo da Cora sem
-        conta a pagar correspondente entra como "Outros", ajustado
-        manualmente depois direto no Bling)."""
         data_emissao = competencia or vencimento
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
-            "data": data_emissao.isoformat(),
+            # O campo de data de emissão se chama "dataEmissao", não "data"
+            # -- confirmado comparando com o JSON de uma conta a pagar real
+            # já existente no Bling (GET /contas/pagar/{id}).
+            "dataEmissao": data_emissao.isoformat(),
             "competencia": data_emissao.isoformat(),
             "valor": valor,
             "historico": historico,
@@ -317,6 +303,9 @@ class BlingClient:
         if situacao_baixada:
             conta_id = (criada.get("data") or criada).get("id")
             if conta_id:
+                # Mesmo motivo do criar_conta_receber_avulsa: o Bling recusa
+                # baixar imediatamente após criar.
+                time.sleep(3)
                 self.baixar_conta_pagar(str(conta_id), vencimento, valor)
         return criada
 
