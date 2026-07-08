@@ -4,10 +4,7 @@ Endpoints:
   POST /webhooks/bling  -> recebe eventos de nota fiscal/pedido do Bling
   POST /webhooks/cora   -> recebe eventos de status de boleto/pagamento da Cora
   GET  /health          -> healthcheck
-  POST /internal/poll   -> dispara o polling manualmente (usado por Cron Job externo)
   GET  /ledger          -> lista os lançamentos e status de conciliação (debug)
-  POST /ledger/{id}/desfazer-conciliacao -> desfaz um casamento incorreto
-  DELETE /ledger/{id}   -> remove um lançamento do ledger interno
 
 A automação em si (o "batimento" propriamente dito) roda em background via
 APScheduler (app/scheduler.py), que faz polling do extrato da Cora e das
@@ -20,9 +17,11 @@ import hmac
 import logging
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from pydantic import BaseModel
 from sqlmodel import select
 
 from app.bootstrap import materializar_credenciais_cora
+from app.clients.bling_client import bling_client
 from app.config import settings
 from app.database import get_session, init_db
 from app.models import BlingToken, LedgerEntry, ProcessedEvent  # noqa: F401 (BlingToken precisa estar importado para o create_all registrar a tabela)
@@ -64,6 +63,52 @@ def internal_poll(x_poll_secret: str = Header(default="")) -> dict:
     poll_cora_extrato()
     poll_bling_contas()
     return {"status": "polling executado"}
+
+
+class BlingTokenIn(BaseModel):
+    access_token: str
+    refresh_token: str
+
+
+@app.post("/internal/bling-token")
+def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="")) -> dict:
+    """Grava manualmente o par access_token/refresh_token do Bling no banco.
+
+    NÃO chama a API do Bling — só escreve no nosso banco o que você já tem.
+    Existe porque a persistência em banco (ver BlingToken em models.py) sempre
+    prioriza o valor salvo no banco sobre o .env/variáveis de ambiente. Se um
+    token antigo/já usado ficou salvo no banco antes de uma nova autorização
+    OAuth, colar o token novo só na variável de ambiente do Render NÃO é o
+    suficiente — o banco continua "vencendo" e reenviando o token velho pro
+    Bling (erro 400). Use este endpoint logo depois de qualquer nova troca de
+    código OAuth para garantir que o banco fique sincronizado com o token
+    válido mais recente."""
+    if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
+        raise HTTPException(status_code=401, detail="secret inválido")
+
+    from datetime import datetime
+
+    with get_session() as session:
+        token = session.get(BlingToken, 1)
+        if token:
+            token.access_token = body.access_token
+            token.refresh_token = body.refresh_token
+            token.updated_at = datetime.utcnow()
+        else:
+            token = BlingToken(
+                id=1, access_token=body.access_token, refresh_token=body.refresh_token
+            )
+        session.add(token)
+        session.commit()
+
+    # Garante que a próxima chamada ao Bling use esse token na hora, sem
+    # esperar o próximo restart do processo.
+    bling_client._access_token = body.access_token
+    bling_client._refresh_token = body.refresh_token
+    bling_client._expires_at = 0.0
+    bling_client._db_carregado = True
+
+    return {"status": "token gravado no banco"}
 
 
 @app.get("/ledger")
