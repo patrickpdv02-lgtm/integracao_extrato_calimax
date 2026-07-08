@@ -59,6 +59,15 @@ class BlingClient:
                 if token:
                     self._access_token = token.access_token
                     self._refresh_token = token.refresh_token
+                    # Sem isso, _expires_at continua em 0.0 (valor do
+                    # __init__) e a 1a chamada do processo força uma
+                    # renovação mesmo tendo acabado de carregar um
+                    # access_token válido do banco — desperdiça o token e
+                    # já causou 429 (rate limit) no Bling. Damos um período
+                    # de confiança pra tentar usar o token carregado antes
+                    # de tentar renovar; se estiver realmente vencido, o
+                    # retry automático em caso de 401 cobre o caso.
+                    self._expires_at = time.time() + 300
                     logger.info("Token do Bling carregado do banco (mais recente que o .env)")
         except Exception:
             logger.exception("Falha ao carregar token do Bling do banco — usando valores do .env")
