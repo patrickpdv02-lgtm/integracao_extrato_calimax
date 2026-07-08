@@ -4,6 +4,7 @@ Endpoints:
   POST /webhooks/bling  -> recebe eventos de nota fiscal/pedido do Bling
   POST /webhooks/cora   -> recebe eventos de status de boleto/pagamento da Cora
   GET  /health          -> healthcheck
+  POST /internal/poll   -> dispara o polling manualmente (usado por Cron Job externo)
   GET  /ledger          -> lista os lançamentos e status de conciliação (debug)
   POST /ledger/{id}/desfazer-conciliacao -> desfaz um casamento incorreto
   DELETE /ledger/{id}   -> remove um lançamento do ledger interno
@@ -46,6 +47,23 @@ def on_startup() -> None:
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
+
+
+@app.post("/internal/poll")
+def internal_poll(x_poll_secret: str = Header(default="")) -> dict:
+    """Dispara os dois ciclos de polling manualmente.
+
+    Existe para plataformas de deploy no plano gratuito (ex: Render Free),
+    que "dormem" o serviço sem tráfego e derrubam o scheduler interno
+    junto. Um Cron Job externo (gratuito) chama esse endpoint a cada poucos
+    minutos para: (1) acordar o serviço e (2) garantir que o polling rode
+    mesmo que o scheduler interno não tenha sobrevivido a um sono/reinício."""
+    if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
+        raise HTTPException(status_code=401, detail="secret inválido")
+
+    poll_cora_extrato()
+    poll_bling_contas()
+    return {"status": "polling executado"}
 
 
 @app.get("/ledger")
