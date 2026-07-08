@@ -235,8 +235,10 @@ class BlingClient:
             "situacao": 2 if situacao_baixada else 1,  # 1=aberto, 2=recebido (ver docs)
             "portador": {"id": settings.bling_conta_id_cora},
         }
-        if competencia:
-            payload["competencia"] = competencia.isoformat()
+        # NOTA: o campo "competencia" causou 400 Bad Request na criação (o
+        # Bling não aceitou o formato enviado) -- desativado por enquanto,
+        # revisar formato correto depois. "vencimento" já reflete a data do
+        # movimento, o que já resolve a conciliação por enquanto.
         if categoria_id:
             payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/receber", json=payload)
@@ -260,8 +262,8 @@ class BlingClient:
             "situacao": 2 if situacao_baixada else 1,
             "portador": {"id": settings.bling_conta_id_cora},
         }
-        if competencia:
-            payload["competencia"] = competencia.isoformat()
+        # NOTA: "competencia" desativado por enquanto -- ver comentário em
+        # criar_conta_receber_avulsa.
         if categoria_id:
             payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/pagar", json=payload)
