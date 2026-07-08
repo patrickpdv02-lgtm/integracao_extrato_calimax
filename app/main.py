@@ -25,7 +25,7 @@ from sqlmodel import select
 from app.bootstrap import materializar_credenciais_cora
 from app.config import settings
 from app.database import get_session, init_db
-from app.models import LedgerEntry, ProcessedEvent
+from app.models import BlingToken, LedgerEntry, ProcessedEvent  # noqa: F401 (BlingToken precisa estar importado para o create_all registrar a tabela)
 from app.scheduler import poll_bling_contas, poll_cora_extrato, start_scheduler
 
 logging.basicConfig(level=settings.log_level)
