@@ -197,33 +197,73 @@ class BlingClient:
         resp = self._request("GET", "/contas/pagar", params=params)
         return resp.json().get("data", [])
 
+    def listar_contas_receber_abertas(self) -> list[dict]:
+        """Contas a receber EM ABERTO (situacao=1), sem filtro de data — são
+        candidatas a "baixar" quando um crédito correspondente aparecer no
+        extrato da Cora (ex: PIX recebido referente a uma venda já lançada
+        no Bling, mas ainda não confirmada como paga)."""
+        params: dict[str, Any] = {"pagina": 1, "limite": 100, "situacao": 1}
+        resp = self._request("GET", "/contas/receber", params=params)
+        return resp.json().get("data", [])
+
+    def listar_contas_pagar_abertas(self) -> list[dict]:
+        """Contas a pagar EM ABERTO (situacao=1) — candidatas a "baixar"
+        quando um débito correspondente aparecer no extrato da Cora."""
+        params: dict[str, Any] = {"pagina": 1, "limite": 100, "situacao": 1}
+        resp = self._request("GET", "/contas/pagar", params=params)
+        return resp.json().get("data", [])
+
     # ------------------------------------------------------------------
     # Criação/baixa de lançamentos (usados quando algo chega da Cora e
     # não existe ainda um lançamento correspondente no Bling)
     # ------------------------------------------------------------------
     def criar_conta_receber_avulsa(
-        self, valor: float, vencimento: date, historico: str, situacao_baixada: bool = True
+        self,
+        valor: float,
+        vencimento: date,
+        historico: str,
+        situacao_baixada: bool = True,
+        competencia: Optional[date] = None,
+        categoria_id: Optional[str] = None,
     ) -> dict:
-        payload = {
+        # Competência de entrada = data da venda. Sem essa informação vinda
+        # da Cora, usamos a própria data do movimento como aproximação.
+        payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
             "valor": valor,
             "historico": historico,
             "situacao": 2 if situacao_baixada else 1,  # 1=aberto, 2=recebido (ver docs)
             "portador": {"id": settings.bling_conta_id_cora},
         }
+        if competencia:
+            payload["competencia"] = competencia.isoformat()
+        if categoria_id:
+            payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/receber", json=payload)
         return resp.json()
 
     def criar_conta_pagar_avulsa(
-        self, valor: float, vencimento: date, historico: str, situacao_baixada: bool = True
+        self,
+        valor: float,
+        vencimento: date,
+        historico: str,
+        situacao_baixada: bool = True,
+        competencia: Optional[date] = None,
+        categoria_id: Optional[str] = None,
     ) -> dict:
-        payload = {
+        # Competência de saída = data do pagamento (normalmente a própria
+        # data do movimento vindo da Cora).
+        payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
             "valor": valor,
             "historico": historico,
             "situacao": 2 if situacao_baixada else 1,
             "portador": {"id": settings.bling_conta_id_cora},
         }
+        if competencia:
+            payload["competencia"] = competencia.isoformat()
+        if categoria_id:
+            payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/pagar", json=payload)
         return resp.json()
 
