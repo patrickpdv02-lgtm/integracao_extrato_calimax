@@ -173,8 +173,7 @@ class BlingClient:
         return resp.json().get("data", [])
 
     # ------------------------------------------------------------------
-    # Contatos (usado para reaproveitar cadastro já existente ao criar
-    # lançamentos avulsos, em vez de criar contato novo toda vez)
+    # Contatos
     # ------------------------------------------------------------------
     def listar_contatos(self, pagina: int = 1, limite: int = 100) -> list[dict]:
         resp = self._request("GET", "/contatos", params={"pagina": pagina, "limite": limite})
@@ -214,28 +213,36 @@ class BlingClient:
 
         return None
 
+    def criar_contato(self, nome: str, documento: str = "") -> int:
+        """Cria um contato novo no Bling. Existe porque o schema oficial da
+        API (OpenAPI) mostra que o campo "contato" na criação de conta a
+        receber/pagar aceita SOMENTE {"id": ...} -- não existe "nome" nesse
+        contexto. Isso explicava o erro persistente "nome do contato não
+        foi preenchido": mandávamos nome mas nunca um id válido, e o Bling
+        tentava (e falhava) resolver um contato inexistente."""
+        doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
+        payload: dict[str, Any] = {
+            "nome": nome[:100],
+            "tipo": "J" if len(doc_limpo) > 11 else "F",
+        }
+        if doc_limpo:
+            payload["numeroDocumento"] = doc_limpo
+        resp = self._request("POST", "/contatos", json=payload)
+        criado = resp.json()
+        return (criado.get("data") or criado).get("id")
+
     # ------------------------------------------------------------------
-    # Criação/baixa de lançamentos (usados quando algo chega da Cora e
-    # não existe ainda um lançamento correspondente no Bling)
+    # Criação/baixa de lançamentos
     # ------------------------------------------------------------------
     def _resolver_contato(self, nome: str, documento: str, default_nome: str) -> dict:
-        """IMPORTANTE (descoberto comparando com um lançamento real do
-        Bling): mesmo referenciando um contato já existente por "id", o
-        Bling ainda exige "nome" preenchido junto -- nunca manda só o id
-        sozinho. E o campo do tipo de pessoa se chama "tipo" (F/J), não
-        "tipoPessoa"."""
+        """Confirmado no schema oficial OpenAPI do Bling: esse campo aceita
+        SOMENTE {"id": ...}. Primeiro tenta achar um contato já cadastrado;
+        se não achar, cria um novo via POST /contatos."""
         nome_final = (nome or default_nome).strip()[:100] or default_nome
-        contato: dict[str, Any] = {"nome": nome_final}
-
         contato_id = self.buscar_contato_id(documento=documento, nome=nome_final)
-        if contato_id:
-            contato["id"] = contato_id
-        else:
-            doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
-            if doc_limpo:
-                contato["numeroDocumento"] = doc_limpo
-                contato["tipo"] = "J" if len(doc_limpo) > 11 else "F"
-        return contato
+        if not contato_id:
+            contato_id = self.criar_contato(nome_final, documento)
+        return {"id": contato_id}
 
     def criar_conta_receber_avulsa(
         self,
@@ -248,27 +255,29 @@ class BlingClient:
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
     ) -> dict:
+        categoria_final = categoria_id or settings.bling_categoria_id_lancamento_credito
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
             "valor": valor,
             "historico": historico,
             "portador": {"id": settings.bling_conta_id_cora},
             "contato": self._resolver_contato(nome_contato, documento_contato, "Consumidor Final"),
+            "categoria": {"id": categoria_final},
         }
         if competencia:
             payload["competencia"] = competencia.isoformat()
-        if categoria_id:
-            payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/receber", json=payload)
         criada = resp.json()
         if situacao_baixada:
             conta_id = (criada.get("data") or criada).get("id")
             if conta_id:
-                # O Bling recusa baixar uma conta imediatamente após criá-la
-                # ("Aguarde alguns instantes para realizar esta operação") --
-                # descoberto via log de erro real. Um respiro curto resolve.
                 time.sleep(3)
-                self.baixar_conta_receber(str(conta_id), vencimento, valor)
+                self.baixar_conta_receber(
+                    str(conta_id), vencimento, valor,
+                    portador_id=settings.bling_conta_id_cora,
+                    categoria_id=categoria_final,
+                    historico=historico,
+                )
         return criada
 
     def criar_conta_pagar_avulsa(
@@ -283,11 +292,9 @@ class BlingClient:
         categoria_id: Optional[str] = None,
     ) -> dict:
         data_emissao = competencia or vencimento
+        categoria_final = categoria_id or settings.bling_categoria_id_outros
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
-            # O campo de data de emissão se chama "dataEmissao", não "data"
-            # -- confirmado comparando com o JSON de uma conta a pagar real
-            # já existente no Bling (GET /contas/pagar/{id}).
             "dataEmissao": data_emissao.isoformat(),
             "competencia": data_emissao.isoformat(),
             "valor": valor,
@@ -296,26 +303,68 @@ class BlingClient:
             "contato": self._resolver_contato(
                 nome_contato, documento_contato, "Fornecedor nao identificado"
             ),
-            "categoria": {"id": categoria_id or settings.bling_categoria_id_outros},
+            "categoria": {"id": categoria_final},
         }
         resp = self._request("POST", "/contas/pagar", json=payload)
         criada = resp.json()
         if situacao_baixada:
             conta_id = (criada.get("data") or criada).get("id")
             if conta_id:
-                # Mesmo motivo do criar_conta_receber_avulsa: o Bling recusa
-                # baixar imediatamente após criar.
                 time.sleep(3)
-                self.baixar_conta_pagar(str(conta_id), vencimento, valor)
+                self.baixar_conta_pagar(
+                    str(conta_id), vencimento, valor,
+                    portador_id=settings.bling_conta_id_cora,
+                    categoria_id=categoria_final,
+                    historico=historico,
+                )
         return criada
 
-    def baixar_conta_receber(self, conta_id: str, data_pagamento: date, valor_pago: float) -> dict:
-        payload = {"baixas": [{"data": data_pagamento.isoformat(), "valor": valor_pago}]}
+    def _detalhe_conta(self, tipo_conta: str, conta_id: str) -> dict:
+        resp = self._request("GET", f"/contas/{tipo_conta}/{conta_id}")
+        return (resp.json() or {}).get("data", {})
+
+    def baixar_conta_receber(
+        self, conta_id: str, data_pagamento: date, valor_pago: float,
+        portador_id: Optional[str] = None, categoria_id: Optional[str] = None,
+        historico: str = "",
+    ) -> dict:
+        """Schema oficial (ContasBaixarContaDTO): data, usarDataVencimento,
+        portador, categoria, historico, valorRecebido -- NÃO existe o
+        formato "baixas": [...] que usávamos antes."""
+        if not categoria_id or not historico:
+            detalhe = self._detalhe_conta("receber", conta_id)
+            portador_id = portador_id or (detalhe.get("portador") or {}).get("id")
+            categoria_id = categoria_id or (detalhe.get("categoria") or {}).get("id")
+            historico = historico or detalhe.get("historico") or ""
+        payload = {
+            "data": data_pagamento.isoformat(),
+            "usarDataVencimento": False,
+            "portador": {"id": portador_id or settings.bling_conta_id_cora},
+            "categoria": {"id": categoria_id or settings.bling_categoria_id_lancamento_credito},
+            "historico": historico or "Baixa via conciliação Cora",
+            "valorRecebido": valor_pago,
+        }
         resp = self._request("POST", f"/contas/receber/{conta_id}/baixar", json=payload)
         return resp.json()
 
-    def baixar_conta_pagar(self, conta_id: str, data_pagamento: date, valor_pago: float) -> dict:
-        payload = {"baixas": [{"data": data_pagamento.isoformat(), "valor": valor_pago}]}
+    def baixar_conta_pagar(
+        self, conta_id: str, data_pagamento: date, valor_pago: float,
+        portador_id: Optional[str] = None, categoria_id: Optional[str] = None,
+        historico: str = "",
+    ) -> dict:
+        if not categoria_id or not historico:
+            detalhe = self._detalhe_conta("pagar", conta_id)
+            portador_id = portador_id or (detalhe.get("portador") or {}).get("id")
+            categoria_id = categoria_id or (detalhe.get("categoria") or {}).get("id")
+            historico = historico or detalhe.get("historico") or ""
+        payload = {
+            "data": data_pagamento.isoformat(),
+            "usarDataVencimento": False,
+            "portador": {"id": portador_id or settings.bling_conta_id_cora},
+            "categoria": {"id": categoria_id or settings.bling_categoria_id_outros},
+            "historico": historico or "Baixa via conciliação Cora",
+            "valorRecebido": valor_pago,
+        }
         resp = self._request("POST", f"/contas/pagar/{conta_id}/baixar", json=payload)
         return resp.json()
 
