@@ -42,3 +42,19 @@ class ProcessedEvent(SQLModel, table=True):
     fonte: str  # "bling" | "cora"
     event_id: str = Field(index=True, unique=True)
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class BlingToken(SQLModel, table=True):
+    """Guarda o access_token/refresh_token do Bling ATUAIS no banco.
+
+    O refresh_token do Bling é de uso único (a cada renovação, o anterior é
+    invalidado). Guardar só em memória quebra toda vez que o processo
+    reinicia (comum no plano Free do Render, que dorme sem tráfego) — o
+    processo novo voltaria a usar o valor antigo, já gasto, salvo no .env.
+    Por isso persistimos aqui: a primeira vez usa o valor do .env como
+    "semente", e a partir daí sempre lê/grava neste registro único (id=1)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    access_token: str
+    refresh_token: str
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
