@@ -32,6 +32,17 @@ class BlingClient:
         self._db_carregado = False
         self._proxima_tentativa_refresh = 0.0
         self._cooldown_segundos = 30
+        # Cache da lista de contatos: sem isso, cada transação sem par
+        # (podem ser 20-30 numa rodada só) refazia a paginação inteira de
+        # /contatos do zero pra achar/confirmar um contato -- centenas de
+        # chamadas em segundos, estourando o limite de 3 req/s do Bling e
+        # fazendo a busca terminar incompleta (concluindo errado que um
+        # contato que já existe "não existe" e tentando criar de novo,
+        # o que o Bling rejeita por CPF/CNPJ duplicado). Um cache curto
+        # (a lista de contatos não muda a cada segundo) resolve.
+        self._contatos_cache: list[dict] = []
+        self._contatos_cache_ts: float = 0.0
+        self._contatos_cache_ttl = 120.0
 
     def _carregar_do_banco(self) -> None:
         if self._db_carregado:
@@ -140,6 +151,14 @@ class BlingClient:
         if resp.status_code == 401 and time.time() >= self._proxima_tentativa_refresh:
             self._expires_at = 0
             resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
+        if resp.status_code == 429:
+            # Limite do Bling é 3 req/s -- uma rodada de polling com muitas
+            # transações sem par facilmente estoura isso em rajada. Espera
+            # um pouco mais que 1s (a janela do limite) e tenta de novo 1x
+            # antes de desistir.
+            logger.warning("Bling respondeu 429 (rate limit) em %s %s -- aguardando e tentando de novo", method, url)
+            time.sleep(1.2)
+            resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
         if resp.status_code >= 400:
             logger.error("Bling respondeu %s em %s %s: %s", resp.status_code, method, url, resp.text[:1000])
         resp.raise_for_status()
@@ -179,13 +198,17 @@ class BlingClient:
         resp = self._request("GET", "/contatos", params={"pagina": pagina, "limite": limite})
         return resp.json().get("data", [])
 
-    def buscar_contato_id(
-        self, documento: str = "", nome: str = "", max_paginas: int = 5
-    ) -> Optional[int]:
-        doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
-        nome_norm = (nome or "").strip().lower()
-        if not doc_limpo and not nome_norm:
-            return None
+    def _listar_todos_contatos_cache(self, max_paginas: int = 10) -> list[dict]:
+        """Retorna a lista de contatos, reaproveitando um cache curto entre
+        chamadas. Sem isso, cada transação sem par (podem ser dezenas numa
+        rodada só) refazia essa paginação inteira do zero, o que facilmente
+        estoura o limite de 3 req/s do Bling e faz a busca terminar
+        incompleta -- concluindo errado que um contato que já existe "não
+        existe" e tentando criar de novo (rejeitado por CPF/CNPJ duplicado,
+        mas ainda assim faz a transação inteira falhar à toa)."""
+        agora = time.time()
+        if self._contatos_cache and (agora - self._contatos_cache_ts) < self._contatos_cache_ttl:
+            return self._contatos_cache
 
         todos: list[dict] = []
         for pagina in range(1, max_paginas + 1):
@@ -199,6 +222,19 @@ class BlingClient:
             todos.extend(contatos)
             if len(contatos) < 100:
                 break
+
+        if todos:
+            self._contatos_cache = todos
+            self._contatos_cache_ts = agora
+        return todos
+
+    def buscar_contato_id(self, documento: str = "", nome: str = "") -> Optional[int]:
+        doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
+        nome_norm = (nome or "").strip().lower()
+        if not doc_limpo and not nome_norm:
+            return None
+
+        todos = self._listar_todos_contatos_cache()
 
         if doc_limpo:
             for c in todos:
@@ -214,34 +250,51 @@ class BlingClient:
         return None
 
     def criar_contato(self, nome: str, documento: str = "") -> int:
-        """Cria um contato novo no Bling. Existe porque o schema oficial da
-        API (OpenAPI) mostra que o campo "contato" na criação de conta a
-        receber/pagar aceita SOMENTE {"id": ...} -- não existe "nome" nesse
-        contexto. Isso explicava o erro persistente "nome do contato não
-        foi preenchido": mandávamos nome mas nunca um id válido, e o Bling
-        tentava (e falhava) resolver um contato inexistente."""
+        """"situacao" é obrigatório aqui (diferente do "situacao" de contas,
+        que é somente-leitura) -- confirmado pelo erro real "Situação
+        inválida" quando omitido."""
         doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
+        nome_final = nome[:100]
         payload: dict[str, Any] = {
-            "nome": nome[:100],
+            "nome": nome_final,
             "tipo": "J" if len(doc_limpo) > 11 else "F",
+            "situacao": "A",
         }
         if doc_limpo:
             payload["numeroDocumento"] = doc_limpo
         resp = self._request("POST", "/contatos", json=payload)
         criado = resp.json()
-        return (criado.get("data") or criado).get("id")
+        contato = criado.get("data") or criado
+        # Atualiza o cache em memória com o contato recém-criado -- evita
+        # que a MESMA rodada de polling tente criar o mesmo contato de novo
+        # (ex: vários pagamentos pro mesmo fornecedor no mesmo lote).
+        if self._contatos_cache:
+            self._contatos_cache.append(
+                {"id": contato.get("id"), "nome": nome_final, "numeroDocumento": doc_limpo}
+            )
+        return contato.get("id")
 
     # ------------------------------------------------------------------
     # Criação/baixa de lançamentos
     # ------------------------------------------------------------------
     def _resolver_contato(self, nome: str, documento: str, default_nome: str) -> dict:
-        """Confirmado no schema oficial OpenAPI do Bling: esse campo aceita
-        SOMENTE {"id": ...}. Primeiro tenta achar um contato já cadastrado;
-        se não achar, cria um novo via POST /contatos."""
         nome_final = (nome or default_nome).strip()[:100] or default_nome
         contato_id = self.buscar_contato_id(documento=documento, nome=nome_final)
         if not contato_id:
-            contato_id = self.criar_contato(nome_final, documento)
+            try:
+                contato_id = self.criar_contato(nome_final, documento)
+            except httpx.HTTPStatusError as exc:
+                # Rede de segurança: se o Bling recusar por CPF/CNPJ já
+                # cadastrado, força atualizar o cache e tenta achar o
+                # contato de novo antes de desistir.
+                texto = exc.response.text if exc.response is not None else ""
+                if "já está cadastrado" in texto or "ja esta cadastrado" in texto.lower():
+                    self._contatos_cache_ts = 0.0
+                    contato_id = self.buscar_contato_id(documento=documento, nome=nome_final)
+                    if not contato_id:
+                        raise
+                else:
+                    raise
         return {"id": contato_id}
 
     def criar_conta_receber_avulsa(
@@ -328,9 +381,6 @@ class BlingClient:
         portador_id: Optional[str] = None, categoria_id: Optional[str] = None,
         historico: str = "",
     ) -> dict:
-        """Schema oficial (ContasBaixarContaDTO): data, usarDataVencimento,
-        portador, categoria, historico, valorRecebido -- NÃO existe o
-        formato "baixas": [...] que usávamos antes."""
         if not categoria_id or not historico:
             detalhe = self._detalhe_conta("receber", conta_id)
             portador_id = portador_id or (detalhe.get("portador") or {}).get("id")
