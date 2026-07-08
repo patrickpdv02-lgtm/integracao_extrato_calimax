@@ -262,12 +262,14 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
         f"#{entry.origem_id}, sem lancamento previo correspondente no Bling] "
         f"{entry.descricao}"
     )[:200]
+    nome_contato = (entry.descricao or "").strip()[:60]
     try:
         if tipo == "entrada":
             bling_client.criar_conta_receber_avulsa(
                 entry.valor,
                 entry.data_movimento.date(),
                 historico,
+                nome_contato=nome_contato,
                 situacao_baixada=True,
                 competencia=entry.data_movimento.date(),
             )
@@ -276,6 +278,7 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
                 entry.valor,
                 entry.data_movimento.date(),
                 historico,
+                nome_contato=nome_contato,
                 situacao_baixada=True,
                 competencia=entry.data_movimento.date(),
             )
