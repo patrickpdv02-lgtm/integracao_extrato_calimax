@@ -121,6 +121,21 @@ def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="
     return {"status": "token gravado no banco"}
 
 
+@app.get("/internal/bling-debug/{tipo}/{conta_id}")
+def bling_debug(tipo: str, conta_id: str, x_poll_secret: str = Header(default="")) -> dict:
+    """Endpoint temporário de diagnóstico: mostra o payload completo de UM
+    lançamento (receber/pagar) direto da API do Bling, pra descobrirmos o
+    nome exato do campo de data de pagamento/recebimento efetivo (a lista
+    só traz 'vencimento', que é a data de VENCIMENTO, não de baixa —
+    por isso a conciliação não está batendo com o extrato da Cora)."""
+    if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
+        raise HTTPException(status_code=401, detail="secret inválido")
+    if tipo not in ("receber", "pagar"):
+        raise HTTPException(status_code=400, detail="tipo deve ser 'receber' ou 'pagar'")
+    resp = bling_client._request("GET", f"/contas/{tipo}/{conta_id}")
+    return resp.json()
+
+
 @app.get("/ledger")
 def listar_ledger(limit: int = 50) -> list[dict]:
     with get_session() as session:
