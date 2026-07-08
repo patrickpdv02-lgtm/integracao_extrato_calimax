@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     poll_interval_minutes: int = 10
     match_window_days: int = 2
     log_level: str = "INFO"
+    internal_poll_secret: str = ""
 
 
 settings = Settings()
