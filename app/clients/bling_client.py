@@ -177,6 +177,12 @@ class BlingClient:
             # (só se não estivermos em cooldown de uma falha recente)
             self._expires_at = 0
             resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
+        if resp.status_code >= 400:
+            # Log temporário com o corpo da resposta -- o Bling costuma
+            # devolver o motivo exato do erro (campo obrigatório faltando,
+            # valor inválido, etc.) e "raise_for_status" sozinho não mostra
+            # isso, só o código HTTP.
+            logger.error("Bling respondeu %s em %s %s: %s", resp.status_code, method, url, resp.text[:1000])
         resp.raise_for_status()
         return resp
 
