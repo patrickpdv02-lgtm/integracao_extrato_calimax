@@ -32,6 +32,14 @@ class BlingClient:
         self._refresh_token = settings.bling_refresh_token
         self._expires_at = 0.0  # epoch seconds; 0 = força refresh na 1a chamada
         self._db_carregado = False
+        # Evita martelar o endpoint de token do Bling quando uma renovação
+        # falha (ex: 429 Too Many Requests): sem isso, cada chamada de API
+        # subsequente tenta renovar de novo, e um lote de N transações da
+        # Cora gera N tentativas de refresh em segundos, o que só piora um
+        # rate limit já em curso. Depois de uma falha, esperamos esse tempo
+        # antes de tentar renovar de novo.
+        self._proxima_tentativa_refresh = 0.0
+        self._cooldown_segundos = 30
 
     # ------------------------------------------------------------------
     # Persistência do token (o refresh_token do Bling é de uso único; sem
@@ -86,26 +94,44 @@ class BlingClient:
 
     def _refresh_access_token(self) -> None:
         self._carregar_do_banco()
+
+        agora = time.time()
+        if agora < self._proxima_tentativa_refresh:
+            # Ainda em cooldown de uma falha recente (ex: 429): não tenta de
+            # novo, usa o access_token atual mesmo (pode estar vencido, mas
+            # evita bater no Bling de novo e piorar o rate limit).
+            logger.warning(
+                "Renovação do token do Bling em cooldown (%.0fs restantes) — pulando tentativa",
+                self._proxima_tentativa_refresh - agora,
+            )
+            return
+
         logger.info("Renovando access_token do Bling via refresh_token")
-        resp = httpx.post(
-            TOKEN_URL,
-            headers={
-                "Authorization": self._basic_auth_header(),
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "1.0",
-            },
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": self._refresh_token,
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
+        try:
+            resp = httpx.post(
+                TOKEN_URL,
+                headers={
+                    "Authorization": self._basic_auth_header(),
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "1.0",
+                },
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": self._refresh_token,
+                },
+                timeout=30,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPStatusError:
+            self._proxima_tentativa_refresh = time.time() + self._cooldown_segundos
+            raise
+
         data = resp.json()
         self._access_token = data["access_token"]
         self._refresh_token = data.get("refresh_token", self._refresh_token)
         # Bling normalmente expira em 6h (21600s); renovamos com folga de 60s
         self._expires_at = time.time() + int(data.get("expires_in", 21600)) - 60
+        self._proxima_tentativa_refresh = 0.0
         self._salvar_no_banco()
         logger.info("Token do Bling renovado e salvo no banco.")
 
@@ -120,8 +146,9 @@ class BlingClient:
     def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         url = f"{settings.bling_api_base}{path}"
         resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
-        if resp.status_code == 401:
+        if resp.status_code == 401 and time.time() >= self._proxima_tentativa_refresh:
             # token pode ter sido invalidado; força um novo refresh e tenta 1x
+            # (só se não estivermos em cooldown de uma falha recente)
             self._expires_at = 0
             resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
         resp.raise_for_status()
