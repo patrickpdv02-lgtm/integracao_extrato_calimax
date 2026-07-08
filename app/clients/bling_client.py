@@ -228,52 +228,74 @@ class BlingClient:
         valor: float,
         vencimento: date,
         historico: str,
+        nome_contato: str = "",
         situacao_baixada: bool = True,
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
     ) -> dict:
-        # Competência de entrada = data da venda. Sem essa informação vinda
-        # da Cora, usamos a própria data do movimento como aproximação.
+        """Cria SEMPRE em aberto (situacao=1) e, se situacao_baixada=True,
+        dá baixa em seguida via /baixar (endpoint que já comprovadamente
+        funciona -- diferente de criar já "nascendo baixada", que o Bling
+        rejeita com "situação da conta é inválida").
+
+        Competência de entrada = data da venda. Sem essa informação vinda
+        da Cora, usamos a própria data do movimento como aproximação."""
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
             "valor": valor,
             "historico": historico,
-            "situacao": 2 if situacao_baixada else 1,  # 1=aberto, 2=recebido (ver docs)
+            "situacao": 1,
             "portador": {"id": settings.bling_conta_id_cora},
+            # Obrigatório -- sem isso o Bling recusa com "O nome do contato
+            # não foi preenchido". Cria um contato avulso pelo nome quando
+            # não temos um id de contato já cadastrado.
+            "contato": {"nome": nome_contato or "Consumidor Final"},
         }
-        # NOTA: o campo "competencia" causou 400 Bad Request na criação (o
-        # Bling não aceitou o formato enviado) -- desativado por enquanto,
-        # revisar formato correto depois. "vencimento" já reflete a data do
-        # movimento, o que já resolve a conciliação por enquanto.
+        if competencia:
+            payload["competencia"] = competencia.isoformat()
         if categoria_id:
             payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/receber", json=payload)
-        return resp.json()
+        criada = resp.json()
+        if situacao_baixada:
+            conta_id = (criada.get("data") or criada).get("id")
+            if conta_id:
+                self.baixar_conta_receber(str(conta_id), vencimento, valor)
+        return criada
 
     def criar_conta_pagar_avulsa(
         self,
         valor: float,
         vencimento: date,
         historico: str,
+        nome_contato: str = "",
         situacao_baixada: bool = True,
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
     ) -> dict:
-        # Competência de saída = data do pagamento (normalmente a própria
-        # data do movimento vindo da Cora).
+        """Mesma lógica de criar_conta_receber_avulsa: cria em aberto e
+        depois dá baixa via /baixar. Contas a pagar também exigem "data"
+        (emissão) e "competencia" preenchidos, além de "contato"."""
+        data_emissao = competencia or vencimento
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
+            "data": data_emissao.isoformat(),
+            "competencia": data_emissao.isoformat(),
             "valor": valor,
             "historico": historico,
-            "situacao": 2 if situacao_baixada else 1,
+            "situacao": 1,
             "portador": {"id": settings.bling_conta_id_cora},
+            "contato": {"nome": nome_contato or "Fornecedor nao identificado"},
         }
-        # NOTA: "competencia" desativado por enquanto -- ver comentário em
-        # criar_conta_receber_avulsa.
         if categoria_id:
             payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/pagar", json=payload)
-        return resp.json()
+        criada = resp.json()
+        if situacao_baixada:
+            conta_id = (criada.get("data") or criada).get("id")
+            if conta_id:
+                self.baixar_conta_pagar(str(conta_id), vencimento, valor)
+        return criada
 
     def baixar_conta_receber(self, conta_id: str, data_pagamento: date, valor_pago: float) -> dict:
         payload = {
