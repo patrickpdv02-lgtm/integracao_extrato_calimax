@@ -59,14 +59,6 @@ class BlingClient:
                 if token:
                     self._access_token = token.access_token
                     self._refresh_token = token.refresh_token
-                    # Sem isso, _expires_at continua em 0.0 (valor do
-                    # __init__) e a 1a chamada do processo força uma
-                    # renovação mesmo tendo acabado de carregar um
-                    # access_token válido do banco — desperdiça o token e
-                    # já causou 429 (rate limit) no Bling. Damos um período
-                    # de confiança pra tentar usar o token carregado antes
-                    # de tentar renovar; se estiver realmente vencido, o
-                    # retry automático em caso de 401 cobre o caso.
                     self._expires_at = time.time() + 300
                     logger.info("Token do Bling carregado do banco (mais recente que o .env)")
         except Exception:
@@ -107,13 +99,6 @@ class BlingClient:
 
         agora = time.time()
 
-        # _headers() decide chamar este método ANTES de carregarmos do banco
-        # (na 1a chamada do processo, _expires_at começa em 0.0). Se o load
-        # do banco acabou de nos dar um token com validade futura (grace
-        # period), não faz sentido continuar e renovar mesmo assim — isso
-        # jogaria fora um refresh_token ainda bom só porque o processo
-        # acabou de subir. Só seguimos com o refresh de verdade se o token
-        # carregado (ou já em memória) realmente está vencido.
         if agora < self._expires_at:
             if self._expires_at != expires_antes_de_carregar:
                 logger.info(
@@ -123,9 +108,6 @@ class BlingClient:
             return
 
         if agora < self._proxima_tentativa_refresh:
-            # Ainda em cooldown de uma falha recente (ex: 429): não tenta de
-            # novo, usa o access_token atual mesmo (pode estar vencido, mas
-            # evita bater no Bling de novo e piorar o rate limit).
             logger.warning(
                 "Renovação do token do Bling em cooldown (%.0fs restantes) — pulando tentativa",
                 self._proxima_tentativa_refresh - agora,
@@ -155,7 +137,6 @@ class BlingClient:
         data = resp.json()
         self._access_token = data["access_token"]
         self._refresh_token = data.get("refresh_token", self._refresh_token)
-        # Bling normalmente expira em 6h (21600s); renovamos com folga de 60s
         self._expires_at = time.time() + int(data.get("expires_in", 21600)) - 60
         self._proxima_tentativa_refresh = 0.0
         self._salvar_no_banco()
@@ -173,15 +154,9 @@ class BlingClient:
         url = f"{settings.bling_api_base}{path}"
         resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
         if resp.status_code == 401 and time.time() >= self._proxima_tentativa_refresh:
-            # token pode ter sido invalidado; força um novo refresh e tenta 1x
-            # (só se não estivermos em cooldown de uma falha recente)
             self._expires_at = 0
             resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
         if resp.status_code >= 400:
-            # Log temporário com o corpo da resposta -- o Bling costuma
-            # devolver o motivo exato do erro (campo obrigatório faltando,
-            # valor inválido, etc.) e "raise_for_status" sozinho não mostra
-            # isso, só o código HTTP.
             logger.error("Bling respondeu %s em %s %s: %s", resp.status_code, method, url, resp.text[:1000])
         resp.raise_for_status()
         return resp
@@ -204,52 +179,98 @@ class BlingClient:
         return resp.json().get("data", [])
 
     def listar_contas_receber_abertas(self) -> list[dict]:
-        """Contas a receber EM ABERTO (situacao=1), sem filtro de data — são
-        candidatas a "baixar" quando um crédito correspondente aparecer no
-        extrato da Cora (ex: PIX recebido referente a uma venda já lançada
-        no Bling, mas ainda não confirmada como paga)."""
         params: dict[str, Any] = {"pagina": 1, "limite": 100, "situacao": 1}
         resp = self._request("GET", "/contas/receber", params=params)
         return resp.json().get("data", [])
 
     def listar_contas_pagar_abertas(self) -> list[dict]:
-        """Contas a pagar EM ABERTO (situacao=1) — candidatas a "baixar"
-        quando um débito correspondente aparecer no extrato da Cora."""
         params: dict[str, Any] = {"pagina": 1, "limite": 100, "situacao": 1}
         resp = self._request("GET", "/contas/pagar", params=params)
         return resp.json().get("data", [])
 
     # ------------------------------------------------------------------
+    # Contatos (usado para reaproveitar cadastro já existente ao criar
+    # lançamentos avulsos, em vez de criar contato novo toda vez)
+    # ------------------------------------------------------------------
+    def listar_contatos(self, pagina: int = 1, limite: int = 100) -> list[dict]:
+        resp = self._request("GET", "/contatos", params={"pagina": pagina, "limite": limite})
+        return resp.json().get("data", [])
+
+    def buscar_contato_id(
+        self, documento: str = "", nome: str = "", max_paginas: int = 5
+    ) -> Optional[int]:
+        """Procura um contato JÁ CADASTRADO no Bling por CPF/CNPJ (prioridade)
+        ou, na falta de documento, por nome exato. Os filtros de busca da
+        API de contatos do Bling não se mostraram confiáveis nos testes, então
+        comparamos localmente, varrendo as primeiras páginas do cadastro.
+        Existe porque, na prática, beneficiários de pagamentos feitos pela
+        Cora (fornecedores, funcionários) costumam já estar cadastrados no
+        Bling -- reaproveitar evita duplicar contato a cada lançamento."""
+        doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
+        nome_norm = (nome or "").strip().lower()
+        if not doc_limpo and not nome_norm:
+            return None
+
+        todos: list[dict] = []
+        for pagina in range(1, max_paginas + 1):
+            try:
+                contatos = self.listar_contatos(pagina=pagina, limite=100)
+            except Exception:
+                logger.exception("Falha ao listar contatos do Bling (página %s)", pagina)
+                break
+            if not contatos:
+                break
+            todos.extend(contatos)
+            if len(contatos) < 100:
+                break
+
+        if doc_limpo:
+            for c in todos:
+                doc_c = "".join(ch for ch in (c.get("numeroDocumento") or "") if ch.isdigit())
+                if doc_c and doc_c == doc_limpo:
+                    return c.get("id")
+
+        if nome_norm:
+            for c in todos:
+                if (c.get("nome") or "").strip().lower() == nome_norm:
+                    return c.get("id")
+
+        return None
+
+    # ------------------------------------------------------------------
     # Criação/baixa de lançamentos (usados quando algo chega da Cora e
     # não existe ainda um lançamento correspondente no Bling)
     # ------------------------------------------------------------------
+    def _resolver_contato(self, nome: str, documento: str, default_nome: str) -> dict:
+        """Monta o objeto "contato" para criação de conta a receber/pagar.
+        Prioriza reaproveitar um contato já cadastrado no Bling (busca por
+        CPF/CNPJ e, na falta dele, por nome exato); se não achar nenhum,
+        lança só com o nome, sem inventar documento -- como combinado com o
+        financeiro ("se não estiverem cadastrados, lança somente o nome
+        mesmo")."""
+        nome_final = (nome or default_nome).strip()[:100] or default_nome
+        contato_id = self.buscar_contato_id(documento=documento, nome=nome_final)
+        if contato_id:
+            return {"id": contato_id}
+        return {"nome": nome_final}
+
     def criar_conta_receber_avulsa(
         self,
         valor: float,
         vencimento: date,
         historico: str,
         nome_contato: str = "",
+        documento_contato: str = "",
         situacao_baixada: bool = True,
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
     ) -> dict:
-        """Cria SEMPRE em aberto (situacao=1) e, se situacao_baixada=True,
-        dá baixa em seguida via /baixar (endpoint que já comprovadamente
-        funciona -- diferente de criar já "nascendo baixada", que o Bling
-        rejeita com "situação da conta é inválida").
-
-        Competência de entrada = data da venda. Sem essa informação vinda
-        da Cora, usamos a própria data do movimento como aproximação."""
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
             "valor": valor,
             "historico": historico,
-            "situacao": 1,
             "portador": {"id": settings.bling_conta_id_cora},
-            # Obrigatório -- sem isso o Bling recusa com "O nome do contato
-            # não foi preenchido". Cria um contato avulso pelo nome quando
-            # não temos um id de contato já cadastrado.
-            "contato": {"nome": nome_contato or "Consumidor Final"},
+            "contato": self._resolver_contato(nome_contato, documento_contato, "Consumidor Final"),
         }
         if competencia:
             payload["competencia"] = competencia.isoformat()
@@ -269,13 +290,15 @@ class BlingClient:
         vencimento: date,
         historico: str,
         nome_contato: str = "",
+        documento_contato: str = "",
         situacao_baixada: bool = True,
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
     ) -> dict:
-        """Mesma lógica de criar_conta_receber_avulsa: cria em aberto e
-        depois dá baixa via /baixar. Contas a pagar também exigem "data"
-        (emissão) e "competencia" preenchidos, além de "contato"."""
+        """Se nenhuma categoria for informada, usa a categoria padrão
+        "Outros" (combinado com o financeiro: débito vindo da Cora sem
+        conta a pagar correspondente entra como "Outros", ajustado
+        manualmente depois direto no Bling)."""
         data_emissao = competencia or vencimento
         payload: dict[str, Any] = {
             "vencimento": vencimento.isoformat(),
@@ -283,12 +306,12 @@ class BlingClient:
             "competencia": data_emissao.isoformat(),
             "valor": valor,
             "historico": historico,
-            "situacao": 1,
             "portador": {"id": settings.bling_conta_id_cora},
-            "contato": {"nome": nome_contato or "Fornecedor nao identificado"},
+            "contato": self._resolver_contato(
+                nome_contato, documento_contato, "Fornecedor nao identificado"
+            ),
+            "categoria": {"id": categoria_id or settings.bling_categoria_id_outros},
         }
-        if categoria_id:
-            payload["categoria"] = {"id": categoria_id}
         resp = self._request("POST", "/contas/pagar", json=payload)
         criada = resp.json()
         if situacao_baixada:
@@ -298,20 +321,12 @@ class BlingClient:
         return criada
 
     def baixar_conta_receber(self, conta_id: str, data_pagamento: date, valor_pago: float) -> dict:
-        payload = {
-            "baixas": [
-                {"data": data_pagamento.isoformat(), "valor": valor_pago}
-            ]
-        }
+        payload = {"baixas": [{"data": data_pagamento.isoformat(), "valor": valor_pago}]}
         resp = self._request("POST", f"/contas/receber/{conta_id}/baixar", json=payload)
         return resp.json()
 
     def baixar_conta_pagar(self, conta_id: str, data_pagamento: date, valor_pago: float) -> dict:
-        payload = {
-            "baixas": [
-                {"data": data_pagamento.isoformat(), "valor": valor_pago}
-            ]
-        }
+        payload = {"baixas": [{"data": data_pagamento.isoformat(), "valor": valor_pago}]}
         resp = self._request("POST", f"/contas/pagar/{conta_id}/baixar", json=payload)
         return resp.json()
 
