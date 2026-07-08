@@ -26,10 +26,18 @@ TOKEN_URL = "https://www.bling.com.br/Api/v3/oauth/token"
 
 class BlingClient:
     def __init__(self) -> None:
+        # Valores do .env usados só como "semente" na primeira execução —
+        # depois disso, o token real vive no banco (ver _carregar_do_banco).
         self._access_token = settings.bling_access_token
         self._refresh_token = settings.bling_refresh_token
-        self._expires_at = 0.0
+        self._expires_at = 0.0  # epoch seconds; 0 = força refresh na 1a chamada
         self._db_carregado = False
+        # Evita martelar o endpoint de token do Bling quando uma renovação
+        # falha (ex: 429 Too Many Requests): sem isso, cada chamada de API
+        # subsequente tenta renovar de novo, e um lote de N transações da
+        # Cora gera N tentativas de refresh em segundos, o que só piora um
+        # rate limit já em curso. Depois de uma falha, esperamos esse tempo
+        # antes de tentar renovar de novo.
         self._proxima_tentativa_refresh = 0.0
         self._cooldown_segundos = 30
         # Cache da lista de contatos: sem isso, cada transação sem par
@@ -44,6 +52,11 @@ class BlingClient:
         self._contatos_cache_ts: float = 0.0
         self._contatos_cache_ttl = 120.0
 
+    # ------------------------------------------------------------------
+    # Persistência do token (o refresh_token do Bling é de uso único; sem
+    # isso, todo restart do processo — comum no plano Free do Render, que
+    # dorme sem tráfego — voltaria a usar o valor antigo do .env e quebraria)
+    # ------------------------------------------------------------------
     def _carregar_do_banco(self) -> None:
         if self._db_carregado:
             return
@@ -84,6 +97,9 @@ class BlingClient:
         except Exception:
             logger.exception("Falha ao salvar token do Bling no banco (vai perder no próximo restart)")
 
+    # ------------------------------------------------------------------
+    # Autenticação
+    # ------------------------------------------------------------------
     def _basic_auth_header(self) -> str:
         raw = f"{settings.bling_client_id}:{settings.bling_client_secret}".encode()
         return "Basic " + base64.b64encode(raw).decode()
@@ -152,12 +168,14 @@ class BlingClient:
             self._expires_at = 0
             resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
         if resp.status_code == 429:
-            # Limite do Bling é 3 req/s -- uma rodada de polling com muitas
-            # transações sem par facilmente estoura isso em rajada. Espera
-            # um pouco mais que 1s (a janela do limite) e tenta de novo 1x
-            # antes de desistir.
             logger.warning("Bling respondeu 429 (rate limit) em %s %s -- aguardando e tentando de novo", method, url)
             time.sleep(1.2)
+            resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
+        if resp.status_code == 400 and "time_limit" in resp.text:
+            logger.warning(
+                "Bling pediu para aguardar (time_limit) em %s %s -- aguardando e tentando de novo", method, url
+            )
+            time.sleep(4)
             resp = httpx.request(method, url, headers=self._headers(), timeout=30, **kwargs)
         if resp.status_code >= 400:
             logger.error("Bling respondeu %s em %s %s: %s", resp.status_code, method, url, resp.text[:1000])
@@ -199,13 +217,6 @@ class BlingClient:
         return resp.json().get("data", [])
 
     def _listar_todos_contatos_cache(self, max_paginas: int = 10) -> list[dict]:
-        """Retorna a lista de contatos, reaproveitando um cache curto entre
-        chamadas. Sem isso, cada transação sem par (podem ser dezenas numa
-        rodada só) refazia essa paginação inteira do zero, o que facilmente
-        estoura o limite de 3 req/s do Bling e faz a busca terminar
-        incompleta -- concluindo errado que um contato que já existe "não
-        existe" e tentando criar de novo (rejeitado por CPF/CNPJ duplicado,
-        mas ainda assim faz a transação inteira falhar à toa)."""
         agora = time.time()
         if self._contatos_cache and (agora - self._contatos_cache_ts) < self._contatos_cache_ttl:
             return self._contatos_cache
@@ -250,9 +261,6 @@ class BlingClient:
         return None
 
     def criar_contato(self, nome: str, documento: str = "") -> int:
-        """"situacao" é obrigatório aqui (diferente do "situacao" de contas,
-        que é somente-leitura) -- confirmado pelo erro real "Situação
-        inválida" quando omitido."""
         doc_limpo = "".join(ch for ch in (documento or "") if ch.isdigit())
         nome_final = nome[:100]
         payload: dict[str, Any] = {
@@ -265,9 +273,6 @@ class BlingClient:
         resp = self._request("POST", "/contatos", json=payload)
         criado = resp.json()
         contato = criado.get("data") or criado
-        # Atualiza o cache em memória com o contato recém-criado -- evita
-        # que a MESMA rodada de polling tente criar o mesmo contato de novo
-        # (ex: vários pagamentos pro mesmo fornecedor no mesmo lote).
         if self._contatos_cache:
             self._contatos_cache.append(
                 {"id": contato.get("id"), "nome": nome_final, "numeroDocumento": doc_limpo}
@@ -284,9 +289,6 @@ class BlingClient:
             try:
                 contato_id = self.criar_contato(nome_final, documento)
             except httpx.HTTPStatusError as exc:
-                # Rede de segurança: se o Bling recusar por CPF/CNPJ já
-                # cadastrado, força atualizar o cache e tenta achar o
-                # contato de novo antes de desistir.
                 texto = exc.response.text if exc.response is not None else ""
                 if "já está cadastrado" in texto or "ja esta cadastrado" in texto.lower():
                     self._contatos_cache_ts = 0.0
@@ -295,6 +297,8 @@ class BlingClient:
                         raise
                 else:
                     raise
+            else:
+                time.sleep(2)
         return {"id": contato_id}
 
     def criar_conta_receber_avulsa(
@@ -307,6 +311,7 @@ class BlingClient:
         situacao_baixada: bool = True,
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
+        forma_pagamento_id: Optional[str] = None,
     ) -> dict:
         categoria_final = categoria_id or settings.bling_categoria_id_lancamento_credito
         payload: dict[str, Any] = {
@@ -319,6 +324,8 @@ class BlingClient:
         }
         if competencia:
             payload["competencia"] = competencia.isoformat()
+        if forma_pagamento_id:
+            payload["formaPagamento"] = {"id": forma_pagamento_id}
         resp = self._request("POST", "/contas/receber", json=payload)
         criada = resp.json()
         if situacao_baixada:
@@ -330,6 +337,7 @@ class BlingClient:
                     portador_id=settings.bling_conta_id_cora,
                     categoria_id=categoria_final,
                     historico=historico,
+                    forma_pagamento_id=forma_pagamento_id,
                 )
         return criada
 
@@ -343,6 +351,7 @@ class BlingClient:
         situacao_baixada: bool = True,
         competencia: Optional[date] = None,
         categoria_id: Optional[str] = None,
+        forma_pagamento_id: Optional[str] = None,
     ) -> dict:
         data_emissao = competencia or vencimento
         categoria_final = categoria_id or settings.bling_categoria_id_outros
@@ -358,6 +367,8 @@ class BlingClient:
             ),
             "categoria": {"id": categoria_final},
         }
+        if forma_pagamento_id:
+            payload["formaPagamento"] = {"id": forma_pagamento_id}
         resp = self._request("POST", "/contas/pagar", json=payload)
         criada = resp.json()
         if situacao_baixada:
@@ -369,6 +380,7 @@ class BlingClient:
                     portador_id=settings.bling_conta_id_cora,
                     categoria_id=categoria_final,
                     historico=historico,
+                    forma_pagamento_id=forma_pagamento_id,
                 )
         return criada
 
@@ -379,7 +391,7 @@ class BlingClient:
     def baixar_conta_receber(
         self, conta_id: str, data_pagamento: date, valor_pago: float,
         portador_id: Optional[str] = None, categoria_id: Optional[str] = None,
-        historico: str = "",
+        historico: str = "", forma_pagamento_id: Optional[str] = None,
     ) -> dict:
         if not categoria_id or not historico:
             detalhe = self._detalhe_conta("receber", conta_id)
@@ -394,13 +406,15 @@ class BlingClient:
             "historico": historico or "Baixa via conciliação Cora",
             "valorRecebido": valor_pago,
         }
+        if forma_pagamento_id:
+            payload["formaPagamento"] = {"id": forma_pagamento_id}
         resp = self._request("POST", f"/contas/receber/{conta_id}/baixar", json=payload)
         return resp.json()
 
     def baixar_conta_pagar(
         self, conta_id: str, data_pagamento: date, valor_pago: float,
         portador_id: Optional[str] = None, categoria_id: Optional[str] = None,
-        historico: str = "",
+        historico: str = "", forma_pagamento_id: Optional[str] = None,
     ) -> dict:
         if not categoria_id or not historico:
             detalhe = self._detalhe_conta("pagar", conta_id)
@@ -415,6 +429,8 @@ class BlingClient:
             "historico": historico or "Baixa via conciliação Cora",
             "valorRecebido": valor_pago,
         }
+        if forma_pagamento_id:
+            payload["formaPagamento"] = {"id": forma_pagamento_id}
         resp = self._request("POST", f"/contas/pagar/{conta_id}/baixar", json=payload)
         return resp.json()
 
