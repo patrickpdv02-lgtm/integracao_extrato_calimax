@@ -62,7 +62,11 @@ def _criar_contraparte_no_bling(entry) -> None:
     aconteceu na Cora e ainda não tinha par (ex: Pix recebido direto,
     tarifa bancária, etc). Já entra baixado, pois o dinheiro já
     efetivamente entrou/saiu da conta."""
-    historico = f"[Cora #{entry.origem_id}] {entry.descricao}"[:200]
+    historico = (
+        f"[NAO CONCILIADO - gerado automaticamente a partir do extrato Cora "
+        f"#{entry.origem_id}, sem lancamento previo correspondente no Bling] "
+        f"{entry.descricao}"
+    )[:200]
     try:
         if entry.tipo == "entrada":
             bling_client.criar_conta_receber_avulsa(
