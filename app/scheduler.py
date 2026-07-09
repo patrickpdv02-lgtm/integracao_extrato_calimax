@@ -1,4 +1,4 @@
-"""Jobs de polling.
+""""Jobs de polling.
 
 Por que polling e não só webhook?
 - A Cora só notifica via webhook eventos de boletos/pagamentos/transferências
@@ -55,6 +55,36 @@ def _de_conta_cora(conta: dict) -> bool:
     um."""
     conta_contabil = conta.get("contaContabil") or {}
     return str(conta_contabil.get("id", "")) == str(settings.bling_conta_id_cora)
+
+
+def _de_conta_cartao(conta: dict) -> bool:
+    """True se o lançamento pertence a um dos portadores de cartão
+    (Crédito ou Débito) -- vendas no cartão, baixadas automaticamente pelo
+    Bling (taxa e prazo já configurados em cada forma de pagamento). Ver
+    _tentar_conciliar_deposito_cartao: um depósito real da Cielo na Cora
+    normalmente é a SOMA de várias dessas baixas, não uma batida 1 pra 1."""
+    conta_contabil = conta.get("contaContabil") or {}
+    portador_id = str(conta_contabil.get("id", ""))
+    return portador_id in (
+        settings.bling_portador_id_cartao_credito,
+        settings.bling_portador_id_cartao_debito,
+    )
+
+
+def _e_entrada_cartao(entry: LedgerEntry) -> bool:
+    """True se um LedgerEntry (origem="bling") corresponde a uma baixa de
+    cartão (Crédito ou Débito) -- inspeciona o raw_payload salvo (o JSON
+    original da conta) porque o ledger não guarda o portador como campo
+    próprio."""
+    try:
+        raw = json.loads(entry.raw_payload or "{}")
+    except Exception:
+        return False
+    portador_id = str((raw.get("contaContabil") or {}).get("id", ""))
+    return portador_id in (
+        settings.bling_portador_id_cartao_credito,
+        settings.bling_portador_id_cartao_debito,
+    )
 
 
 def _nomes_parecidos(a: str, b: str) -> bool:
@@ -136,6 +166,9 @@ def _processar_credito_cora(
         logger.exception("Falha ao listar contas a receber abertas do Bling")
         abertas = []
 
+    # 1. Match exato de valor -> baixa total. Se houver mais de um candidato
+    # com o mesmo valor, tenta desempatar pelo nome do contato; se
+    # continuar ambíguo, NÃO arrisca escolher errado — cai pro próximo passo.
     exatos = [c for c in abertas if abs(float(c.get("valor", 0)) - valor) <= TOLERANCIA_VALOR]
     if len(exatos) > 1:
         exatos = [
@@ -148,6 +181,9 @@ def _processar_credito_cora(
         ):
             return
 
+    # 2. Sem match exato: tenta achar candidato pra BAIXA PARCIAL (valor da
+    # conta aberta maior que o valor recebido agora). Só faz isso se restar
+    # exatamente 1 candidato razoável (valor maior + nome parecido).
     parciais = [
         c for c in abertas
         if float(c.get("valor", 0)) > valor + TOLERANCIA_VALOR
@@ -159,11 +195,83 @@ def _processar_credito_cora(
         ):
             return
 
+    # 2.5. Tenta casar com a SOMA de baixas de cartão (Crédito/Débito) já
+    # registradas no ledger via poll_bling_contas. A Cielo agrupa várias
+    # vendas baixadas no mesmo período num depósito líquido só -- por isso
+    # somamos os candidatos pendentes da janela em vez de exigir batida
+    # exata de 1 conta (ver _tentar_conciliar_deposito_cartao). O valor de
+    # cada baixa já vem líquido (taxa descontada pelo próprio Bling, via
+    # taxas.aliquota/prazo + liquidação automática configurados em cada
+    # forma de pagamento), então não recalculamos taxa nenhuma aqui.
+    if _tentar_conciliar_deposito_cartao(session, tx_id, valor, data_mov, descricao, raw):
+        return
+
+    # 3. Sem candidato em aberto: tenta casar com algo que o Bling já
+    # lançou automaticamente (ex: transferência Bling Conta -> Cora
+    # Calimax, que já nasce baixada nos dois lados dentro do Bling).
     entry, status = registrar_lancamento(
         session, "cora", tx_id, "entrada", valor, data_mov, descricao, raw
     )
     if status == "sem_par":
         _criar_avulsa_nao_conciliada(entry, "entrada")
+
+
+def _tentar_conciliar_deposito_cartao(
+    session, tx_id: str, valor: float, data_mov: datetime, descricao: str, raw: dict,
+) -> bool:
+    """Tenta casar um depósito da Cielo na Cora com a SOMA de várias baixas
+    de cartão (portadores Cartão de Crédito/Débito) já registradas no
+    nosso ledger como "bling" pendente (ver poll_bling_contas, que também
+    varre esses dois portadores além do Banco Cora Calimax). Retorna True
+    se conciliou.
+
+    Simples de propósito: soma TODOS os candidatos pendentes dentro da
+    janela (CARTAO_MATCH_WINDOW_DAYS), sem tentar achar uma combinação/
+    subconjunto -- a suposição é que a janela é curta o bastante (poucos
+    dias) pra que tudo que está pendente ali pertença ao mesmo lote de
+    liquidação da Cielo. Se a soma não bater exato, não faz nada (cai pro
+    fluxo normal) -- evita conciliar errado por ambiguidade."""
+    janela = timedelta(days=settings.cartao_match_window_days)
+    candidatos = session.exec(
+        select(LedgerEntry).where(
+            LedgerEntry.origem == "bling",
+            LedgerEntry.tipo == "entrada",
+            LedgerEntry.status == "pendente",
+        )
+    ).all()
+    candidatos = [
+        c for c in candidatos
+        if abs(c.data_movimento - data_mov) <= janela and _e_entrada_cartao(c)
+    ]
+    if not candidatos:
+        return False
+
+    soma = sum(c.valor for c in candidatos)
+    if abs(soma - valor) > TOLERANCIA_VALOR:
+        return False
+
+    entry_cora = LedgerEntry(
+        origem="cora", origem_id=tx_id, tipo="entrada", valor=valor,
+        data_movimento=data_mov, descricao=descricao,
+        raw_payload=_dump(raw), status="conciliado",
+    )
+    session.add(entry_cora)
+    session.commit()
+    session.refresh(entry_cora)
+
+    for c in candidatos:
+        c.status = "conciliado"
+        c.matched_with_id = entry_cora.id
+        session.add(c)
+    entry_cora.matched_with_id = candidatos[0].id
+    session.add(entry_cora)
+    session.commit()
+
+    logger.info(
+        "Depósito cartão conciliado: Cora#%s (valor=%.2f) <-> %d baixas Bling (soma=%.2f)",
+        tx_id, valor, len(candidatos), soma,
+    )
+    return True
 
 
 def _processar_debito_cora(
@@ -182,10 +290,15 @@ def _processar_debito_cora(
         ):
             return
 
+    # Sem candidato em aberto (ou ambíguo): tenta casar com uma conta a
+    # pagar já baixada no Bling (ex: financeiro já marcou como paga por lá).
     entry, status = registrar_lancamento(
         session, "cora", tx_id, "saida", valor, data_mov, descricao, raw
     )
     if status == "sem_par":
+        # Cria automaticamente no Bling já baixada -- o ajuste de categoria
+        # é feito manualmente depois, direto no Bling (combinado com o
+        # financeiro da Calimax).
         _criar_avulsa_nao_conciliada(entry, "saida")
 
 
@@ -291,6 +404,10 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
     pede ao pagar/transferir). O contato é reaproveitado do cadastro do
     Bling quando já existir (ver BlingClient._resolver_contato); senão,
     lança só com o nome."""
+    # O payload completo salvo no ledger (raw_payload) é a própria transação
+    # da Cora -- extraímos dele o beneficiário/documento e os detalhes extra
+    # em vez de guardar em outro lugar, pra não precisar mudar o schema do
+    # ledger.
     raw: dict = {}
     try:
         raw = json.loads(entry.raw_payload or "{}")
@@ -368,11 +485,16 @@ def _forma_pagamento_id(raw: dict, tipo: str) -> str:
 
 def poll_bling_contas() -> None:
     """Lê contas a receber/pagar BAIXADAS recentemente no Bling, filtradas
-    pela conta contábil "Banco Cora Calimax" (não há webhook pra esse
-    recurso, por isso o polling). Serve como pool de candidatos pro caso em
-    que o Bling já lançou e baixou algo automaticamente (ex: transferência
-    interna Bling Conta -> Cora Calimax) antes do extrato da Cora confirmar
-    -- ver _processar_credito_cora / _processar_debito_cora."""
+    pela conta contábil "Banco Cora Calimax" OU pelos portadores de cartão
+    (Crédito/Débito) -- não há webhook pra esse recurso, por isso o
+    polling. Serve como pool de candidatos pro caso em que o Bling já
+    lançou e baixou algo automaticamente antes do extrato da Cora
+    confirmar: (a) transferência interna Bling Conta -> Cora Calimax, que
+    já nasce baixada nos dois lados dentro do Bling; (b) vendas no cartão,
+    baixadas automaticamente pelo Bling (taxa/prazo configurados em cada
+    forma de pagamento) -- essas viram candidatas à conciliação por SOMA
+    contra um depósito real da Cielo (ver
+    _processar_credito_cora / _tentar_conciliar_deposito_cartao)."""
     desde = (date.today() - timedelta(days=settings.match_window_days + 1)).isoformat()
 
     with get_session() as session:
@@ -385,9 +507,9 @@ def poll_bling_contas() -> None:
 
         for conta in receber:
             try:
-                if not _de_conta_cora(conta):
+                if not (_de_conta_cora(conta) or _de_conta_cartao(conta)):
                     continue
-                if conta.get("situacao") not in (2, "recebido", "3"):
+                if conta.get("situacao") not in (2, "recebido", "3"):  # ajustar conforme doc/situacao real
                     continue
                 registrar_lancamento(
                     session,
