@@ -1,15 +1,7 @@
-"""Middleware FastAPI: conciliacao Bling <-> Cora para a Calimax.
-
-ATENCAO -- reconstrucao: este arquivo foi perdido do meu scratchpad local
-(nao do GitHub/Render, que continuam com a versao em producao) e foi
-recriado com base na documentacao interna deste projeto. Antes de colar
-por cima do que ja esta no GitHub, compare com a versao la para nao
-regredir nada -- os unicos trechos GARANTIDAMENTE novos aqui sao o import
-de app.ofx_generator e o endpoint /internal/ofx-extrato-cora no final.
-"""
+"""Middleware FastAPI: conciliacao Bling <-> Cora para a Calimax."""
 import json
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import httpx
@@ -65,9 +57,8 @@ def health() -> dict:
 
 
 # ----------------------------------------------------------------------
-# Polling manual (usado pelo Cron Job externo para acordar o servico no
-# plano Free do Render, e para forcar uma rodada de conciliacao sob
-# demanda durante testes)
+# Polling manual (mantido para diagnostico/uso pontual sob demanda -- o
+# polling automatico por intervalo foi pausado, ver app/scheduler.py).
 # ----------------------------------------------------------------------
 @app.post("/internal/poll")
 def internal_poll(_: None = Depends(_checar_poll_secret)) -> dict:
@@ -196,19 +187,43 @@ def internal_formas_pagamento_status(_: None = Depends(_checar_poll_secret)) -> 
 
 # ----------------------------------------------------------------------
 # Gerador de OFX a partir do extrato da Cora -- ver app/ofx_generator.py.
-# Uso: baixar o arquivo aqui e importar manualmente em Financeiro > Caixas
-# e Bancos > [conta Banco Cora Calimax] > Conciliacao > Selecione um
-# arquivo, no Bling. Nao ha endpoint de API no Bling para automatizar essa
-# importacao (confirmado no schema OpenAPI oficial), entao este endpoint
-# so cobre a metade automatizavel (gerar o arquivo); o upload continua
-# manual por enquanto.
+#
+# Fluxo atual (substitui o polling automatico por intervalo): 1x por dia
+# este endpoint eh chamado pedindo o dia anterior (data_inicio=data_fim=
+# ontem), o .ofx resultante eh salvo com o nome ja carimbado com a data
+# (evita reimportar o mesmo intervalo duas vezes -- o Bling nao aceita
+# ranges sobrepostos na Conciliacao Bancaria) e importado em Financeiro >
+# Caixas e Bancos > [conta Banco Cora Calimax] > Conciliacao > Selecione
+# um arquivo. La dentro o Bling ja: baixa contas a receber/pagar quando
+# acha 1 match sem ambiguidade, suporta vincular 1 lancamento do banco a
+# VARIAS contas ao mesmo tempo (cobre o caso Cielo -- soma de baixas de
+# cartao batendo com 1 deposito) e permite criar um lancamento novo (com
+# o historico combinado) pro que nao for identificado. Nao ha endpoint de
+# API no Bling pra automatizar esse upload/conciliacao (confirmado no
+# schema OpenAPI oficial) -- esse passo continua manual (ou assistido via
+# Claude in Chrome, com o usuario ja logado).
+#
+# Parametros: passe data_inicio/data_fim (YYYY-MM-DD) para um intervalo
+# exato (uso recomendado no fluxo diario). Sem eles, cai no comportamento
+# antigo de "ultimos `dias` dias" (util so pra teste manual/pontual).
 # ----------------------------------------------------------------------
 @app.get("/internal/ofx-extrato-cora")
 def internal_ofx_extrato_cora(
-    dias: int = 7, _: None = Depends(_checar_poll_secret)
+    dias: int = 7,
+    data_inicio: Optional[str] = None,
+    data_fim: Optional[str] = None,
+    _: None = Depends(_checar_poll_secret),
 ) -> Response:
-    fim = date.today()
-    inicio = fim - timedelta(days=dias)
+    if data_inicio and data_fim:
+        try:
+            inicio = datetime.strptime(data_inicio, "%Y-%m-%d").date()
+            fim = datetime.strptime(data_fim, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="data_inicio/data_fim devem estar em YYYY-MM-DD")
+    else:
+        fim = date.today()
+        inicio = fim - timedelta(days=dias)
+
     try:
         transacoes = cora_client.consultar_extrato(inicio, fim)
     except Exception as exc:
@@ -279,10 +294,11 @@ def deletar_ledger(entry_id: int, _: None = Depends(_checar_poll_secret)) -> dic
 
 # ----------------------------------------------------------------------
 # Webhooks -- o Bling so emite para pedido/produto/estoque/nota fiscal
-# (nao ha webhook de financeiro, por isso o polling em scheduler.py cobre
-# contas a pagar/receber). A Cora emite para eventos de boletos/pagamentos/
-# transferencias iniciados via API -- um Pix avulso recebido nao dispara
-# nada, por isso tambem dependemos do polling do extrato.
+# (nao ha webhook de financeiro). A Cora emite para eventos de boletos/
+# pagamentos/transferencias iniciados via API -- um Pix avulso recebido
+# nao dispara nada. Mantidos por compatibilidade; nao ha mais polling
+# automatico por tras deles (ver app/scheduler.py), entao so tem efeito
+# pratico se voce chamar poll_* manualmente/via /internal/poll.
 # ----------------------------------------------------------------------
 @app.post("/webhooks/bling")
 async def webhook_bling(payload: dict) -> dict:
