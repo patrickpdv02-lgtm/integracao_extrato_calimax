@@ -101,6 +101,15 @@ def forcar_token_bling(body: BlingTokenIn, x_poll_secret: str = Header(default="
         session.add(token)
         session.commit()
 
+    # Garante que a próxima chamada ao Bling use esse token na hora, sem
+    # esperar o próximo restart do processo. IMPORTANTE: não zeramos
+    # _expires_at aqui — isso forçaria um refresh imediato mesmo já tendo
+    # um access_token válido em mãos, o que sob carga (várias transações
+    # da Cora tentando criar contraparte ao mesmo tempo) já causou uma
+    # rajada de tentativas de refresh e um 429 (rate limit) no Bling.
+    # Assumimos que o access_token acabou de ser emitido e vale por mais
+    # alguns minutos; se estiver errado, o retry automático em caso de 401
+    # (ver _request) cobre o caso.
     from time import time as _time
 
     bling_client._access_token = body.access_token
@@ -123,8 +132,98 @@ def bling_debug(caminho: str, request: Request, x_poll_secret: str = Header(defa
     tentativa. NÃO expor isso publicamente depois de terminar a investigação."""
     if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
         raise HTTPException(status_code=401, detail="secret inválido")
-    resp = bling_client._request("GET", f"/{caminho}", params=dict(request.query_params))
+    try:
+        resp = bling_client._request("GET", f"/{caminho}", params=dict(request.query_params))
+    except Exception as exc:
+        # Expõe o erro real do Bling (código + corpo da resposta) em vez de
+        # deixar virar um 500 genérico sem detalhe -- só pra este endpoint de
+        # diagnóstico temporário.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        body = getattr(getattr(exc, "response", None), "text", None)
+        return {"erro": str(exc), "status_code": status, "corpo_resposta": body}
     return resp.json()
+
+
+# IDs das formas de pagamento de cartão (Elo/Master/Visa x débito/crédito x
+# parcelas x com-ou-sem link de pagamento), cadastradas aos poucos no Bling
+# ao longo da conversa com o financeiro. Usado só pelo endpoint de
+# diagnóstico abaixo -- conferir de uma vez só se cada uma está com
+# taxas.aliquota, taxas.prazo e liquidação automática configurados certo,
+# em vez de abrir uma por uma no Bling.
+FORMAS_PAGAMENTO_CARTAO: dict[str, str] = {
+    # Débito
+    "10488493": "Cartão Débito Elo",
+    "10488554": "Cartão Débito Elo - Link",
+    "10488492": "Cartão Débito Master",
+    "10488559": "Cartão Débito Master - Link",
+    "4508995": "Cartão Débito Visa",
+    "10488581": "Cartão Débito Visa - Link",
+    # Crédito 1x (à vista)
+    "10488476": "Cartão Crédito Elo 1x",
+    "10488555": "Cartão Crédito Elo 1x - Link",
+    "10488467": "Cartão Crédito Master 1x",
+    "10488557": "Cartão Crédito Master 1x - Link",
+    "4508990": "Cartão Crédito Visa 1x",
+    "10488544": "Cartão Crédito Visa 1x - Link",
+    # Crédito parcelado - Link
+    "10488543": "Cartão Crédito Elo 2x - Link",
+    "10488556": "Cartão Crédito Elo 3x - Link",
+    "10488558": "Cartão Crédito Master 2x - Link",
+    "10488749": "Cartão Crédito Master 3x - Link",
+    "10488545": "Cartão Crédito Visa 2x - Link",
+    "10488546": "Cartão Crédito Visa 3x - Link",
+    # Crédito parcelado - sem Link
+    "10488780": "Cartão Crédito Elo 2x",
+    "10488796": "Cartão Crédito Elo 3x",
+    "10488805": "Cartão Crédito Elo 4x",
+    "10488468": "Cartão Crédito Master 2x",
+    "10488776": "Cartão Crédito Master 3x",
+    "10488777": "Cartão Crédito Master 4x",
+    "10488466": "Cartão Crédito Visa 2x",
+    "10488765": "Cartão Crédito Visa 3x",
+    "10488766": "Cartão Crédito Visa 4x",
+}
+
+
+@app.get("/internal/formas-pagamento-status")
+def formas_pagamento_status(x_poll_secret: str = Header(default="")) -> dict:
+    """Diagnóstico temporário: consulta no Bling cada forma de pagamento de
+    cartão cadastrada (ver FORMAS_PAGAMENTO_CARTAO acima) e devolve taxa,
+    prazo e demais configuração de cada uma, pra conferir de uma vez só se
+    estão certas -- em vez de abrir uma por uma no Bling. NÃO expor isso
+    publicamente depois de terminar a investigação."""
+    if settings.internal_poll_secret and x_poll_secret != settings.internal_poll_secret:
+        raise HTTPException(status_code=401, detail="secret inválido")
+
+    resultados = []
+    for forma_id, nome_esperado in FORMAS_PAGAMENTO_CARTAO.items():
+        try:
+            dados = bling_client.buscar_forma_pagamento(forma_id)
+            resultados.append(
+                {
+                    "id": forma_id,
+                    "nome_esperado": nome_esperado,
+                    "descricao_bling": dados.get("descricao"),
+                    "situacao": dados.get("situacao"),
+                    "condicao": dados.get("condicao"),
+                    "taxas": dados.get("taxas"),
+                    "dadosCartao": dados.get("dadosCartao"),
+                }
+            )
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            body = getattr(getattr(exc, "response", None), "text", None)
+            resultados.append(
+                {
+                    "id": forma_id,
+                    "nome_esperado": nome_esperado,
+                    "erro": str(exc),
+                    "status_code": status,
+                    "corpo_resposta": body,
+                }
+            )
+
+    return {"total": len(resultados), "formas": resultados}
 
 
 @app.get("/ledger")
@@ -232,9 +331,14 @@ async def webhook_bling(request: Request, x_bling_signature_256: str = Header(de
 
     logger.info("Webhook Bling recebido: %s (eventId=%s)", evento, event_id)
 
+    # Nota fiscal emitida geralmente cria uma conta a receber correspondente.
+    # Disparamos um poll pontual das contas a receber para pegar esse
+    # lançamento mais rápido do que esperar o próximo ciclo agendado.
     if evento.startswith("invoice."):
         poll_bling_contas()
 
+    # Sempre responder 2xx rapidamente (Bling reenvia por até 3 dias em
+    # caso contrário, e desativa o webhook após muitas falhas).
     return {"status": "recebido"}
 
 
@@ -266,6 +370,9 @@ async def webhook_cora(request: Request, x_cora_signature: str = Header(default=
 
     logger.info("Webhook Cora recebido: %s", payload.get("event", payload))
 
+    # Um boleto pago / pagamento concluído já vai aparecer no extrato no
+    # próximo poll, mas disparamos um poll pontual para reduzir a latência
+    # de conciliação.
     poll_cora_extrato()
 
     return {"status": "recebido"}
