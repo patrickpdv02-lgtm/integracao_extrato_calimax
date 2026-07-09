@@ -136,9 +136,6 @@ def _processar_credito_cora(
         logger.exception("Falha ao listar contas a receber abertas do Bling")
         abertas = []
 
-    # 1. Match exato de valor -> baixa total. Se houver mais de um candidato
-    # com o mesmo valor, tenta desempatar pelo nome do contato; se
-    # continuar ambíguo, NÃO arrisca escolher errado — cai pro próximo passo.
     exatos = [c for c in abertas if abs(float(c.get("valor", 0)) - valor) <= TOLERANCIA_VALOR]
     if len(exatos) > 1:
         exatos = [
@@ -151,9 +148,6 @@ def _processar_credito_cora(
         ):
             return
 
-    # 2. Sem match exato: tenta achar candidato pra BAIXA PARCIAL (valor da
-    # conta aberta maior que o valor recebido agora). Só faz isso se restar
-    # exatamente 1 candidato razoável (valor maior + nome parecido).
     parciais = [
         c for c in abertas
         if float(c.get("valor", 0)) > valor + TOLERANCIA_VALOR
@@ -165,9 +159,6 @@ def _processar_credito_cora(
         ):
             return
 
-    # 3. Sem candidato em aberto: tenta casar com algo que o Bling já
-    # lançou automaticamente (ex: transferência Bling Conta -> Cora
-    # Calimax, que já nasce baixada nos dois lados dentro do Bling).
     entry, status = registrar_lancamento(
         session, "cora", tx_id, "entrada", valor, data_mov, descricao, raw
     )
@@ -191,15 +182,10 @@ def _processar_debito_cora(
         ):
             return
 
-    # Sem candidato em aberto (ou ambíguo): tenta casar com uma conta a
-    # pagar já baixada no Bling (ex: financeiro já marcou como paga por lá).
     entry, status = registrar_lancamento(
         session, "cora", tx_id, "saida", valor, data_mov, descricao, raw
     )
     if status == "sem_par":
-        # Cria automaticamente no Bling já baixada -- o ajuste de categoria
-        # é feito manualmente depois, direto no Bling (combinado com o
-        # financeiro da Calimax).
         _criar_avulsa_nao_conciliada(entry, "saida")
 
 
@@ -209,12 +195,21 @@ def _baixar_e_registrar(
 ) -> bool:
     """Dá baixa (total ou parcial) numa conta do Bling já existente e
     registra os dois lados do ledger já conciliados entre si. Retorna True
-    se deu certo."""
+    se deu certo.
+
+    Para conta a pagar: manda formaPagamento="Débito Automático Calimax"
+    (combinado com o financeiro) -- esse forma de pagamento é reservado
+    especificamente pra esse caso (conta a pagar JÁ CADASTRADA no Bling que
+    bate com um débito da Cora), diferente do Pix/Boleto usados quando
+    criamos uma conta avulsa do zero (ver _forma_pagamento_id)."""
     try:
         if tipo_conta == "receber":
             bling_client.baixar_conta_receber(str(conta_bling["id"]), data_mov.date(), valor)
         else:
-            bling_client.baixar_conta_pagar(str(conta_bling["id"]), data_mov.date(), valor)
+            bling_client.baixar_conta_pagar(
+                str(conta_bling["id"]), data_mov.date(), valor,
+                forma_pagamento_id=settings.bling_forma_pagamento_id_debito_automatico,
+            )
         logger.info(
             "Baixa no Bling: conta a %s #%s, valor=%.2f (Cora#%s)",
             tipo_conta, conta_bling.get("id"), valor, tx_id,
@@ -296,10 +291,6 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
     pede ao pagar/transferir). O contato é reaproveitado do cadastro do
     Bling quando já existir (ver BlingClient._resolver_contato); senão,
     lança só com o nome."""
-    # O payload completo salvo no ledger (raw_payload) é a própria transação
-    # da Cora -- extraímos dele o beneficiário/documento e os detalhes extra
-    # em vez de guardar em outro lugar, pra não precisar mudar o schema do
-    # ledger.
     raw: dict = {}
     try:
         raw = json.loads(entry.raw_payload or "{}")
@@ -354,7 +345,12 @@ def _forma_pagamento_id(raw: dict, tipo: str) -> str:
     boleto (débito) quanto pra recebimento de boleto emitido pela Calimax
     (crédito) -- por isso duas IDs de boleto diferentes conforme o sentido.
     TRANSFER/FEE não têm forma de pagamento própria cadastrada no Bling
-    pra essa conta, então caem no Pix (única outra forma cadastrada)."""
+    pra essa conta, então caem no Pix (única outra forma cadastrada).
+
+    NOTA: isso só é usado no caminho de CRIAÇÃO de avulsa (sem conta
+    correspondente no Bling). Quando existe conta a pagar já cadastrada
+    (ex: débito automático de contas recorrentes), o caminho é outro -- ver
+    _baixar_e_registrar, que usa "Débito Automático Calimax" nesse caso."""
     tipo_op = ((raw.get("transaction") or {}).get("type") or "").strip().upper()
     eh_boleto = tipo_op == "PAYMENT"
     if tipo == "entrada":
@@ -391,7 +387,7 @@ def poll_bling_contas() -> None:
             try:
                 if not _de_conta_cora(conta):
                     continue
-                if conta.get("situacao") not in (2, "recebido", "3"):  # ajustar conforme doc/situacao real
+                if conta.get("situacao") not in (2, "recebido", "3"):
                     continue
                 registrar_lancamento(
                     session,
