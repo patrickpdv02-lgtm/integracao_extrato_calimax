@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     bling_forma_pagamento_id_boleto_receber: str = "9281428"
     bling_forma_pagamento_id_pix: str = "4868031"
     bling_forma_pagamento_id_boleto_pagar: str = "4868012"
+    bling_forma_pagamento_id_debito_automatico: str = "10488308"
 
     # Cora
     cora_env: str = "stage"
