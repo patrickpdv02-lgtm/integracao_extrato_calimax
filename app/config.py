@@ -38,7 +38,30 @@ class Settings(BaseSettings):
     bling_forma_pagamento_id_boleto_receber: str = "9281428"
     bling_forma_pagamento_id_pix: str = "4868031"
     bling_forma_pagamento_id_boleto_pagar: str = "4868012"
+    # "Débito Automático Calimax" -- usada especificamente quando a Cora
+    # debita algo que JÁ TEM uma conta a pagar cadastrada e aberta no Bling
+    # (ex: contas recorrentes/débito automático real, cadastradas na Cora
+    # como TRANSFER). Diferente das formas acima (Pix/Boleto), que só
+    # entram quando criamos uma conta avulsa do zero, sem par no Bling.
     bling_forma_pagamento_id_debito_automatico: str = "10488308"
+
+    # Portadores (contas financeiras) "Cartão de Crédito" e "Cartão
+    # Débito" no Bling -- usados como conta única tanto pra abertura
+    # (venda no cartão, valor bruto) quanto pra baixa (valor líquido, já
+    # calculado pelo próprio Bling via taxas.aliquota/prazo de cada forma
+    # de pagamento + "Liquidação automática dos recebíveis" configurada em
+    # cada uma). Substituem o modelo antigo "Cliente" (aberto) + "Cielo"
+    # (baixa manual), que deixava sobrar saldo de taxa retida numa conta
+    # separada.
+    bling_portador_id_cartao_credito: str = "14889686986"
+    bling_portador_id_cartao_debito: str = "14889444703"
+    # Janela (em dias) usada pra somar baixas recentes dos portadores de
+    # cartão acima quando um depósito real da Cielo aparece no extrato da
+    # Cora -- a Cielo agrupa várias vendas baixadas no Bling num depósito
+    # líquido só, por isso somamos as baixas pendentes da janela em vez de
+    # exigir batida exata de uma única conta (ver
+    # scheduler._tentar_conciliar_deposito_cartao).
+    cartao_match_window_days: int = 3
 
     # Cora
     cora_env: str = "stage"
