@@ -32,31 +32,12 @@ class BlingClient:
         self._refresh_token = settings.bling_refresh_token
         self._expires_at = 0.0  # epoch seconds; 0 = força refresh na 1a chamada
         self._db_carregado = False
-        # Evita martelar o endpoint de token do Bling quando uma renovação
-        # falha (ex: 429 Too Many Requests): sem isso, cada chamada de API
-        # subsequente tenta renovar de novo, e um lote de N transações da
-        # Cora gera N tentativas de refresh em segundos, o que só piora um
-        # rate limit já em curso. Depois de uma falha, esperamos esse tempo
-        # antes de tentar renovar de novo.
         self._proxima_tentativa_refresh = 0.0
         self._cooldown_segundos = 30
-        # Cache da lista de contatos: sem isso, cada transação sem par
-        # (podem ser 20-30 numa rodada só) refazia a paginação inteira de
-        # /contatos do zero pra achar/confirmar um contato -- centenas de
-        # chamadas em segundos, estourando o limite de 3 req/s do Bling e
-        # fazendo a busca terminar incompleta (concluindo errado que um
-        # contato que já existe "não existe" e tentando criar de novo,
-        # o que o Bling rejeita por CPF/CNPJ duplicado). Um cache curto
-        # (a lista de contatos não muda a cada segundo) resolve.
         self._contatos_cache: list[dict] = []
         self._contatos_cache_ts: float = 0.0
         self._contatos_cache_ttl = 120.0
 
-    # ------------------------------------------------------------------
-    # Persistência do token (o refresh_token do Bling é de uso único; sem
-    # isso, todo restart do processo — comum no plano Free do Render, que
-    # dorme sem tráfego — voltaria a usar o valor antigo do .env e quebraria)
-    # ------------------------------------------------------------------
     def _carregar_do_banco(self) -> None:
         if self._db_carregado:
             return
@@ -97,9 +78,6 @@ class BlingClient:
         except Exception:
             logger.exception("Falha ao salvar token do Bling no banco (vai perder no próximo restart)")
 
-    # ------------------------------------------------------------------
-    # Autenticação
-    # ------------------------------------------------------------------
     def _basic_auth_header(self) -> str:
         raw = f"{settings.bling_client_id}:{settings.bling_client_secret}".encode()
         return "Basic " + base64.b64encode(raw).decode()
@@ -216,7 +194,13 @@ class BlingClient:
         resp = self._request("GET", "/contatos", params={"pagina": pagina, "limite": limite})
         return resp.json().get("data", [])
 
-    def _listar_todos_contatos_cache(self, max_paginas: int = 10) -> list[dict]:
+    def _listar_todos_contatos_cache(self, max_paginas: int = 100) -> list[dict]:
+        """max_paginas=100 (10000 contatos) -- o limite antigo (10 páginas/
+        1000 contatos) era menor que a base real de contatos do Bling (1655,
+        confirmado ao vivo via /internal/bling-debug), causando "não existe"
+        incorreto pra qualquer contato além da página 10 (ex: PATRICK
+        ALCANTARA PLASTINA, na página 17) -- causa raiz real dos erros
+        "Falha ao criar lançamento avulso" em lote."""
         agora = time.time()
         if self._contatos_cache and (agora - self._contatos_cache_ts) < self._contatos_cache_ttl:
             return self._contatos_cache
@@ -233,6 +217,9 @@ class BlingClient:
             todos.extend(contatos)
             if len(contatos) < 100:
                 break
+            # Respiro pequeno entre páginas pra não bater no limite de
+            # 3 req/s do Bling numa base grande de contatos.
+            time.sleep(0.35)
 
         if todos:
             self._contatos_cache = todos
