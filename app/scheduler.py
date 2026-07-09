@@ -1,4 +1,4 @@
-""""Jobs de polling.
+"""Jobs de polling.
 
 Por que polling e não só webhook?
 - A Cora só notifica via webhook eventos de boletos/pagamentos/transferências
@@ -105,8 +105,14 @@ def poll_cora_extrato() -> None:
       bata no valor (baixa pode ser parcial, se o valor recebido for menor
       que o total da conta); (2) casar com algo que o Bling já lançou
       automaticamente (ex: transferência interna Bling Conta -> Cora
-      Calimax, que já nasce baixada nos dois lados); (3) se nada bater,
-      cria um lançamento avulso mesmo assim, marcado como não conciliado.
+      Calimax, que já nasce baixada nos dois lados). REGRA FIXA (combinada
+      com o financeiro da Calimax): o app NUNCA cria uma conta a receber a
+      partir de um lançamento da Cora -- no máximo dá baixa numa conta que
+      já existe no Bling, e só quando o match é único e sem ambiguidade. Se
+      houver mais de uma conta aberta com o mesmo valor/cliente (ex: NFs
+      diferentes) ou nenhuma bater, o lançamento fica marcado como
+      "não identificado" (pendente no ledger, sem nenhuma ação no Bling)
+      para revisão manual.
     - Débito (dinheiro saindo da Cora, ex: pagamento a fornecedor/
       funcionário): tentamos casar com uma conta a pagar (aberta ou já
       baixada) do Bling. Se não achar nada, criamos automaticamente no
@@ -209,11 +215,12 @@ def _processar_credito_cora(
     # 3. Sem candidato em aberto: tenta casar com algo que o Bling já
     # lançou automaticamente (ex: transferência Bling Conta -> Cora
     # Calimax, que já nasce baixada nos dois lados dentro do Bling).
-    entry, status = registrar_lancamento(
-        session, "cora", tx_id, "entrada", valor, data_mov, descricao, raw
-    )
-    if status == "sem_par":
-        _criar_avulsa_nao_conciliada(entry, "entrada")
+    # REGRA FIXA: nunca cria conta a receber a partir de lançamento da
+    # Cora. Se não achar par (status "sem_par", inclusive nos casos
+    # ambíguos dos passos 1/2 acima, ex: mesmo valor/cliente com NF
+    # diferente), o lançamento só fica registrado no ledger como
+    # pendente ("não identificado") -- nenhuma ação é feita no Bling.
+    registrar_lancamento(session, "cora", tx_id, "entrada", valor, data_mov, descricao, raw)
 
 
 def _tentar_conciliar_deposito_cartao(
@@ -358,38 +365,6 @@ def _baixar_e_registrar(
     return True
 
 
-def _descrever_transacao_cora(raw: dict) -> str:
-    """Monta um resumo legível dos dados da transação da Cora para colocar
-    no histórico do lançamento no Bling: tipo de operação (Pix/boleto/
-    transferência), beneficiário/contraparte (inclusive em pagamento de
-    boleto, onde o beneficiário também vem no counterParty), documento,
-    a descrição/detalhamento opcional que a Cora pede ao efetuar um
-    pagamento ou transferência, e a categoria informada na Cora (se houver).
-    """
-    transacao = raw.get("transaction") or {}
-    tipo_op = transacao.get("type", "")
-    contraparte = transacao.get("counterParty") or {}
-    nome_cp = contraparte.get("name", "")
-    doc_cp = contraparte.get("identity", "")
-    descricao_cora = transacao.get("description", "")
-    categoria = transacao.get("category") or {}
-    categoria_txt = " / ".join(v for v in (categoria.get("main"), categoria.get("sub")) if v)
-
-    partes = []
-    if tipo_op:
-        partes.append(f"Tipo Cora: {tipo_op}")
-    if nome_cp:
-        benef = f"Beneficiario: {nome_cp}"
-        if doc_cp:
-            benef += f" (doc. {doc_cp})"
-        partes.append(benef)
-    if descricao_cora:
-        partes.append(f"Descricao na Cora: {descricao_cora}")
-    if categoria_txt:
-        partes.append(f"Categoria na Cora: {categoria_txt}")
-    return " | ".join(partes)
-
-
 def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
     """Cria no Bling o lançamento equivalente a uma transação que já
     aconteceu na Cora e não achou nenhum par (nem em aberto, nem já
@@ -414,17 +389,24 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
     except Exception:
         pass
 
-    detalhe_cora = _descrever_transacao_cora(raw)
-    historico = (
-        f"[NAO CONCILIADO - gerado automaticamente a partir do extrato Cora "
-        f"#{entry.origem_id}, sem lancamento previo correspondente no Bling] "
-        f"{entry.descricao}" + (f" | {detalhe_cora}" if detalhe_cora else "")
-    )[:200]
-
     contraparte = (raw.get("transaction") or {}).get("counterParty") or {}
     nome_contato = (contraparte.get("name") or entry.descricao or "").strip()[:60]
     documento_contato = contraparte.get("identity", "")
     forma_pagamento_id = _forma_pagamento_id(raw, tipo)
+
+    # Histórico enxuto (pedido do financeiro -- a versão anterior, com todos
+    # os detalhes extra da transação da Cora, ficava grande demais e difícil
+    # de ler na listagem do Bling). Sem o prefixo "NAO CONCILIADO": o
+    # financeiro tira manualmente esse texto do histórico quando identifica
+    # o lançamento, e um prefixo fixo só atrapalharia essa edição. Mantém só
+    # o código da transação da Cora (útil pra achar duplicata/rastrear a
+    # origem), nome do cliente/credor e o tipo de pagamento. O detalhamento
+    # completo continua disponível no raw_payload salvo no ledger.
+    tipo_pagamento_legivel = _tipo_pagamento_legivel(raw)
+    historico = (
+        f"Gerado automaticamente #{entry.origem_id} - "
+        f"{nome_contato or 'Sem nome'} - {tipo_pagamento_legivel}"
+    )[:200]
 
     try:
         if tipo == "entrada":
@@ -453,6 +435,19 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
         logger.info("Criado lançamento avulso (não conciliado) no Bling para Cora#%s", entry.origem_id)
     except Exception:
         logger.exception("Falha ao criar lançamento avulso no Bling para Cora#%s", entry.origem_id)
+
+
+def _tipo_pagamento_legivel(raw: dict) -> str:
+    """Label curto e legível do transaction.type real da Cora, usado só no
+    histórico enxuto do lançamento avulso (ver _criar_avulsa_nao_conciliada).
+    Mesmo enum de _forma_pagamento_id (PIX | PAYMENT | TRANSFER | FEE)."""
+    tipo_op = ((raw.get("transaction") or {}).get("type") or "").strip().upper()
+    return {
+        "PIX": "Pix",
+        "PAYMENT": "Boleto",
+        "TRANSFER": "Transferencia",
+        "FEE": "Tarifa",
+    }.get(tipo_op, tipo_op or "N/D")
 
 
 def _forma_pagamento_id(raw: dict, tipo: str) -> str:
