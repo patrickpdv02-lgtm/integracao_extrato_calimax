@@ -540,13 +540,22 @@ def poll_bling_contas() -> None:
 
 
 def start_scheduler() -> BackgroundScheduler:
+    """Polling automatico (a cada poll_interval_minutes) PAUSADO.
+
+    A partir de agora a conciliacao roda 1x por dia, via OFX importado na
+    tela nativa de Conciliacao Bancaria do Bling (ver
+    /internal/ofx-extrato-cora em main.py). La dentro o Bling ja baixa
+    contas a receber/pagar identificadas sem ambiguidade e suporta
+    vincular 1 lancamento do banco a VARIAS contas ao mesmo tempo (cobre o
+    caso Cielo -- soma de baixas de cartao batendo com 1 deposito), alem
+    de permitir criar um lancamento novo pro que nao for identificado.
+
+    Manter poll_cora_extrato/poll_bling_contas rodando em paralelo por
+    intervalo processaria a mesma transacao da Cora duas vezes (uma via
+    API aqui, outra via OFX no Bling) e duplicaria lancamentos -- por isso
+    elas ficam disponiveis so sob demanda, via POST /internal/poll.
+    """
     scheduler = BackgroundScheduler()
-    scheduler.add_job(
-        poll_cora_extrato, "interval", minutes=settings.poll_interval_minutes, id="poll_cora"
-    )
-    scheduler.add_job(
-        poll_bling_contas, "interval", minutes=settings.poll_interval_minutes, id="poll_bling"
-    )
     scheduler.start()
-    logger.info("Scheduler iniciado (intervalo=%smin)", settings.poll_interval_minutes)
+    logger.info("Scheduler iniciado sem jobs automaticos (fluxo diario via OFX)")
     return scheduler
