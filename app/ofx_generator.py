@@ -118,6 +118,7 @@ def gerar_ofx(transacoes: list, data_inicio: date, data_fim: date) -> str:
     <STMTTRN> dentro de <BANKTRANLIST>, e <LEDGERBAL> (saldo -- somamos as
     transacoes do proprio lote como aproximacao, ja que nao e o saldo real
     da conta que importa aqui, e sim as movimentacoes)."""
+    transacoes = transacoes or []  # Cora retorna None (nao []) quando nao ha transacoes no periodo (ex.: dias sem movimentacao); sem isso os loops abaixo estouram TypeError.
     agora = datetime.utcnow()
     saldo_lote = sum(
         (float(tx.get("amount", 0)) / 100) * (1 if (tx.get("type") or "").upper() == "CREDIT" else -1)
