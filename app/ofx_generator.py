@@ -99,6 +99,10 @@ def _transacao_para_stmttrn(tx: dict) -> str:
     nome_final = nome_sanitizado or descricao_sanitizada or "Movimentacao Cora"
     descricao_e_distinta = nome_sanitizado and descricao_sanitizada and (descricao_sanitizada.upper() != nome_sanitizado.upper())
     memo_final = descricao_sanitizada if descricao_e_distinta else ""
+    identidade_bruta = (transacao_info.get("counterParty") or {}).get("identity", "") or ""
+    identidade_sanitizada = _sanitizar(identidade_bruta) if identidade_bruta.strip() else ""
+    partes_memo = [p for p in [memo_final, ("CPF/CNPJ:" + identidade_sanitizada) if identidade_sanitizada else ""] if p]
+    memo_final = " | ".join(partes_memo)
 
     linhas = [
         "<STMTTRN>",
