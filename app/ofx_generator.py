@@ -91,8 +91,21 @@ def _transacao_para_stmttrn(tx: dict) -> str:
     dt = _to_datetime(data_str) if data_str else datetime.utcnow()
 
     transacao_info = tx.get("transaction", {}) or {}
-    contraparte_nome = (transacao_info.get("counterParty") or {}).get("name", "")
-    descricao = transacao_info.get("description") or contraparte_nome or "Movimentacao Cora"
+    contraparte_nome = (transacao_info.get("counterParty") or {}).get("name", "") or ""
+    descricao_bruta = transacao_info.get("description") or ""
+    nome_sanitizado = _sanitizar(contraparte_nome) if contraparte_nome.strip() else ""
+    descricao_sanitizada = _sanitizar(descricao_bruta) if descricao_bruta.strip() else ""
+        # Bling concatena NAME+MEMO na Conciliacao (campo Observacoes) -- Cora
+        # raramente traz descricao distinta do nome, entao repetir o mesmo
+        # texto nos dois campos duplicava (ou triplicava) o nome na tela.
+        if not nome_sanitizado and not descricao_sanitizada:
+        nome_final, memo_final = "Movimentacao Cora", ""
+        elif not nome_sanitizado:
+        nome_final, memo_final = descricao_sanitizada, ""
+        elif not descricao_sanitizada or descricao_sanitizada.upper() == nome_sanitizado.upper():
+        nome_final, memo_final = nome_sanitizado, ""
+        else:
+        nome_final, memo_final = nome_sanitizado, descricao_sanitizada
 
     linhas = [
         "<STMTTRN>",
@@ -100,8 +113,8 @@ def _transacao_para_stmttrn(tx: dict) -> str:
         "<DTPOSTED>" + _fmt_data_hora(dt),
         "<TRNAMT>" + ("%.2f" % valor),
         "<FITID>" + tx_id,
-        "<NAME>" + _sanitizar(contraparte_nome or descricao),
-        "<MEMO>" + _sanitizar(descricao),
+        "<NAME>" + nome_final,
+        "<MEMO>" + memo_final,
         "</STMTTRN>",
     ]
     return "\n".join(linhas)
