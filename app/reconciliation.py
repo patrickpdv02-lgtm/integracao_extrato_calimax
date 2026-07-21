@@ -39,8 +39,7 @@ def _candidatos(session: Session, entry: LedgerEntry) -> list[LedgerEntry]:
     return [
         c
         for c in resultado
-        if abs(c.valor - entry.valor) <= TOLERANCIA_VALOR
-        and abs((c.data_movimento - entry.data_movimento)) <= janela
+      if c.valor == entry.valor        and abs((c.data_movimento - entry.data_movimento)) <= janela
     ]
 
 
