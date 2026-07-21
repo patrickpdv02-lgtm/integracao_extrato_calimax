@@ -416,7 +416,7 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
                 historico,
                 nome_contato=nome_contato,
                 documento_contato=documento_contato,
-                situacao_baixada=True,
+                situacao_baixada=False,
                 competencia=entry.data_movimento.date(),
                 forma_pagamento_id=forma_pagamento_id,
             )
@@ -427,7 +427,7 @@ def _criar_avulsa_nao_conciliada(entry, tipo: str) -> None:
                 historico,
                 nome_contato=nome_contato,
                 documento_contato=documento_contato,
-                situacao_baixada=True,
+                situacao_baixada=False,
                 competencia=entry.data_movimento.date(),
                 categoria_id=settings.bling_categoria_id_outros,
                 forma_pagamento_id=forma_pagamento_id,
