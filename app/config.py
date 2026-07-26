@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     # externo (ex: Render Cron Jobs) para acordar o serviço no plano Free,
     # que "dorme" sem tráfego e mata o scheduler interno junto.
     internal_poll_secret: str = ""
-
+    # OneDrive (Microsoft Graph API) — upload automático de OFX
+    onedrive_client_id: str = ""
+    onedrive_client_secret: str = ""
+    onedrive_refresh_token: str = ""
+    onedrive_folder_id_calimax: str = ""
 
 settings = Settings()
