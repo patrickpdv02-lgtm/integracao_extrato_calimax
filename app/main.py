@@ -3,6 +3,7 @@ import json
 import logging
 from datetime import date, datetime, timedelta
 from typing import Optional
+from app.clients.onedrive_client import onedrive_client
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
@@ -237,7 +238,55 @@ def internal_ofx_extrato_cora(
         media_type="application/x-ofx",
         headers={"Content-Disposition": f'attachment; filename="{nome_arquivo}"'},
     )
+# ----------------------------------------------------------------------
+# Upload diário de OFX para o OneDrive — chamado por cron externo
+# (cron-job.org) uma vez por dia, gerando o OFX do dia anterior e
+# subindo direto para a pasta configurada no OneDrive.
+# ----------------------------------------------------------------------
+@app.post("/internal/ofx-daily-onedrive")
+def internal_ofx_daily_onedrive(
+    data_inicio: Optional[str] = None,
+    data_fim: Optional[str] = None,
+    _: None = Depends(_checar_poll_secret),
+) -> dict:
+    from app.ofx_generator import gerar_ofx
 
+    if data_inicio and data_fim:
+        try:
+            inicio = datetime.strptime(data_inicio, "%Y-%m-%d").date()
+            fim = datetime.strptime(data_fim, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="data_inicio/data_fim devem estar em YYYY-MM-DD")
+    else:
+        fim = (date.today() - timedelta(days=1))
+        inicio = fim
+
+    if not settings.onedrive_folder_id_calimax:
+        raise HTTPException(status_code=500, detail="ONEDRIVE_FOLDER_ID_CALIMAX nao configurado")
+
+    try:
+        transacoes = cora_client.consultar_extrato(inicio, fim)
+    except Exception as exc:
+        logger.exception("Falha ao consultar extrato da Cora para OFX diário")
+        raise HTTPException(status_code=502, detail=f"Falha ao consultar extrato: {exc}")
+
+    ofx_texto = gerar_ofx(transacoes, inicio, fim)
+    nome_arquivo = f"extrato-cora-calimax-{inicio.isoformat()}.ofx"
+
+    try:
+        result = onedrive_client.upload_arquivo(
+            settings.onedrive_folder_id_calimax,
+            nome_arquivo,
+            ofx_texto.encode("utf-8"),
+        )
+        return {
+            "status": "ok",
+            "arquivo": result.get("name"),
+            "tamanho": result.get("size"),
+        }
+    except Exception as exc:
+        logger.exception("Falha ao fazer upload do OFX para OneDrive")
+        raise HTTPException(status_code=502, detail=f"Falha no upload OneDrive: {exc}")
 
 # ----------------------------------------------------------------------
 # Ledger interno -- consulta e correcao manual
