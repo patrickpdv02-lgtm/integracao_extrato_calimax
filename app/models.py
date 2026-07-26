@@ -58,3 +58,10 @@ class BlingToken(SQLModel, table=True):
     access_token: str
     refresh_token: str
     updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+class OneDriveToken(SQLModel, table=True):
+    """Armazena o refresh_token do OneDrive (Microsoft Graph API).
+    Atualizado automaticamente a cada renovação de token."""
+    id: int = Field(default=None, primary_key=True)
+    refresh_token: str
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
