@@ -367,3 +367,8 @@ async def webhook_cora(payload: dict) -> dict:
     except Exception:
         logger.exception("Falha ao processar webhook da Cora")
     return {"status": "recebido"}
+
+
+# Cielo (Extrato Eletronico via API) -- ver app/cielo_routes.py
+from app.cielo_routes import router as cielo_router  # noqa: E402
+app.include_router(cielo_router)
